@@ -3,6 +3,108 @@
 All notable changes to pi-sakura-cyberdeck. Pi >= 1.5.0 shows new package entries
 once after updating; run `/sakura-changelog` on any supported Pi to read this file.
 
+## [1.5.4] - 2026-12-03
+
+### Highlights
+
+- **Full Pi 1.7.0 compatibility**: honors Pi's `readonly string[]` render contract and `Container`
+  frame-identity caching, adapts `/zentui` to Pi 1.7.0's lowercase keybinding-driven `SettingsList`
+  hints, adds mouse and keybinding support to dialogs, and resolves config paths lazily for
+  `--agent-dir`.
+- **Faster rendering & non-blocking probes**: identity-preserving frame caches for the footer,
+  editor and selector borders, gradient/style caching with SGR coalescing, linear parsing for custom
+  footer formats and Thought trails, and fully async git, runtime and package-version probes with
+  cancellation.
+- **Hardened persistence & lifecycle**: atomic symlink- and size-guarded config saves, live `/theme`
+  switches without restarting Pi, BiDi/SGR sanitization for extension statuses, and zero hanging
+  timers across all five extensions.
+
+### Added
+
+- Mouse and keybinding support in interactive dialogs:
+  - `/zentui` settings modal supports clicking section tabs, clicking list items and mouse-wheel
+    scrolling with overscroll containment.
+  - `/sakura-changelog` supports mouse-wheel scrolling, `Ctrl+C` close and Pi's `tui.select.*`
+    keybindings.
+- Atomic JSON config persistence (`extensions/shared/config-file.ts`) with automatic parent
+  directory creation, symlink and file-mode preservation, pre-read regular-file and size guards,
+  `fsync` + atomic rename and rollback on failure; corrupt config files are never overwritten.
+- Shared TUI context and color-math utilities (`extensions/shared/tui-context.ts`) unifying
+  interactive TUI gating, finite width normalization and gradient interpolation across all
+  extensions.
+
+### Performance
+
+- **Identity-preserving render caches**: static footer renders, `PolishedEditor`,
+  `WrappedPolishedEditor` and selector border wrappers reuse cached line arrays on unchanged frames
+  so Pi 1.6.0+ `Container` skips redundant redraws. Default segments and `cwd` labels are skipped
+  when unused by a custom `footerFormat`, and text-only `$context` no longer wakes the footer pulse
+  timer.
+- **Color, gradient & style hot paths**: scalar RGB-to-256 conversion without per-call tuple
+  allocations, bounded LRU caches for Sakura gradients, static Macaron gauges and Starship style
+  specs, and consecutive-SGR coalescing to reduce ANSI sequences on 256-color terminals.
+- **Non-blocking project probes**: `git`, runtime and package-version probes now use async
+  `fs/promises` with `AbortSignal` cancellation and bounded mtime-aware caching instead of
+  synchronous filesystem calls.
+- **Linear parsers**: `footer-format` now uses an iterative parser and linear orphan-separator
+  cleanup (preventing stack overflows on deeply nested `(` and regex backtracking); `thinking-trail`
+  adds a plain-text fast path and linear code-fence scanning.
+- **Streaming & standalone extensions**: `live-context` skips redundant updates when token counts
+  are unchanged; `claude-shimmer` skips full-text estimation scans when authoritative usage is
+  present; `header` slices artwork to the active width before painting; `matrix` precomputes its
+  candy ANSI palette table.
+
+### Fixed
+
+- **Pi 1.7.0 & dialogs**:
+  - Restored the `Tab/Shift+Tab to switch sections` hint in `/zentui` on Pi 1.7.0 (where
+    `SettingsList` renders lowercase keybinding hints) while staying compatible with Pi 1.5.x and
+    never rewriting item descriptions at narrow widths.
+  - Zentui and Matrix resolve config paths lazily via `getAgentDir()`, honoring Pi 1.7.0's
+    `--agent-dir` flag and runtime `PI_CODING_AGENT_DIR` changes.
+  - Fixed strict TypeScript compatibility with Pi 1.6.0+'s `Component.render(): readonly string[]`
+    and ensured render helpers never mutate frozen caller arrays.
+- **Zentui core, footer & chrome**:
+  - Mid-session `/theme` switches now propagate immediately to the editor, footer, tool cards and
+    color mode without restarting Pi.
+  - Narrow-footer layout no longer overflows its column budget; non-finite context values format
+    cleanly as `--`; `toHomePath` matches Windows drive and UNC prefixes case-insensitively.
+  - Bare git repositories and `.git/` subdirectories are handled cleanly without spurious errors,
+    and transient `git status --show-stash` probe failures are retried instead of cached for the
+    whole process.
+  - `thinking-trail` handles CRLF fenced code blocks and closing tags inside fenced code cleanly.
+  - `tool-execution` resets SGR before the right rail, handles CRLF and empty context lines in diff
+    stats, preserves grapheme clusters in card titles, and forwards captured mouse drag/release
+    events (matching `PolishedEditor`).
+  - Extension statuses strip BiDi override characters, terminate unclosed original SGR spans and
+    strip SGR when `colorMode === "none"` (`NO_COLOR` / `TERM=dumb`).
+  - Prototype patches roll back atomically on partial install failure, and disabling features across
+    `session_start` switches cleanly uninstalls prior UI and timers.
+  - Added `thinking-trail` to `/zentui` usage help and argument completions, and validated inputs
+    when saving path-display and extension-status settings.
+- **Color detection & standalone extensions**:
+  - `detectColorMode` and `syncColorMode` handle `TERM=dumb`, `PI_TRUE_COLOR`, `TMUX`/`screen`
+    precedence, `"none"` theme modes and non-finite RGB channels cleanly.
+  - `claude-shimmer` pauses its clock and freezes stall timing during `ui_prompt_start` /
+    `ui_prompt_end`, suppresses false completion notices after pre-message API errors, resets active
+    tool counts across turns and sessions, and restores Pi's working UI on `session_shutdown`.
+  - `matrix` pauses during UI prompts, reloads config on `session_start`, rejects extra tokens in
+    `/sakura-matrix` commands, and guards invalid widths/heights and `ctx.isIdle?.()`.
+  - `header` emits zero ANSI sequences in `NO_COLOR` mode across all widths and only clears a header
+    it owns on shutdown.
+  - `changelog` handles fenced code blocks, narrow/non-finite widths, empty `0/0` states and
+    headless `notify` fallbacks safely.
+  - Every timer across all five extensions calls `.unref?.()` so background timers never hold the
+    Node process open on exit.
+
+### Development
+
+- Bumped `scripts/dev-setup.mjs` default Pi host to `1.7.0`, honored `PI_HOST_ROOT` in
+  `test/theme.test.ts`, upgraded `scripts/check.mjs` to a lexer-based import scanner, removed the
+  `style.ts` ↔ `config.ts` type import cycle, decomposed high-complexity modules
+  (`footer-segments.ts`, `git.ts`, `settings-command.ts`), and added static invariant tests plus an
+  end-to-end test suite (`npm run test:e2e`) wired into CI.
+
 ## [1.5.3] - 2026-11-28
 
 ### Highlights
