@@ -110,6 +110,37 @@ function sameProjectProbes(a: ProjectProbePlan, b: ProjectProbePlan): boolean {
 	);
 }
 
+type ActiveTuiLike = Pick<TUI, "invalidate" | "requestRender"> & { readonly mode?: unknown };
+
+/**
+ * Pi's fullscreen `ScrollView` subtracts 1 column only when `fullscreenScrollbar` is `"always"`.
+ * Under the default `"auto"` mode, transcript children receive the full width `W` and the
+ * transient scrollbar overlays column `W - 1`, overwriting the right border of framed cards.
+ * Reserving 1 column ourselves in fullscreen `"auto"` keeps card frames closed and aligned with
+ * `"always"` without width jitter as the scrollbar appears and fades.
+ */
+function transcriptRightInset(pi: ExtensionAPI, tui: ActiveTuiLike | undefined): number {
+	const liveMode = typeof tui?.mode === "string" ? tui.mode : undefined;
+	if (liveMode === "regular") return 0;
+
+	let settings: { tuiMode?: unknown; fullscreenScrollbar?: unknown } | undefined;
+	if (typeof (pi as { getSettings?: unknown }).getSettings === "function") {
+		try {
+			const raw = pi.getSettings();
+			if (raw && typeof raw === "object") settings = raw;
+		} catch {
+			// Older or restricted host: fall back to live TUI mode below.
+		}
+	}
+
+	const tuiMode =
+		liveMode ?? (settings ? (settings.tuiMode === "regular" ? "regular" : "fullscreen") : undefined);
+	if (tuiMode !== "fullscreen") return 0;
+
+	const scrollbar = settings?.fullscreenScrollbar;
+	return scrollbar === "always" || scrollbar === "hidden" ? 0 : 1;
+}
+
 export default function (pi: ExtensionAPI) {
 	const state: FooterState = createInitialState(emptyGitStatus());
 	const sessionLifecycle = new SessionLifecycle();
@@ -120,8 +151,8 @@ export default function (pi: ExtensionAPI) {
 	let probePlan: { version: number; plan: ProjectProbePlan } | undefined;
 	let activeCtx: ExtensionContext | undefined;
 	let activeTheme: Theme | undefined;
-	/** Pi's TUI, as seen by our footer or editor factory; needed to drop cached renders. */
-	let activeTui: Pick<TUI, "invalidate" | "requestRender"> | undefined;
+	/** Pi's TUI, as seen by our footer or editor factory; needed to drop cached renders and inspect mode. */
+	let activeTui: ActiveTuiLike | undefined;
 	let requestFooterRender: (() => void) | undefined;
 	let syncFooterAnimation: (() => void) | undefined;
 	let getActiveExtensionStatuses: () => ReadonlyMap<string, string> = () => new Map();
@@ -335,9 +366,10 @@ export default function (pi: ExtensionAPI) {
 				// Host prototype method missing or changed: keep remaining surfaces & session startup intact.
 			}
 		};
+		const getTranscriptRightInset = () => transcriptRightInset(pi, activeTui);
 		tryInstall(() => installSelectorBorderStyle(getActiveTheme, getCurrentConfig));
-		tryInstall(() => installUserMessageStyle(getActiveTheme, getCurrentConfig));
-		tryInstall(() => installToolExecutionStyle(getActiveTheme));
+		tryInstall(() => installUserMessageStyle(getActiveTheme, getCurrentConfig, getTranscriptRightInset));
+		tryInstall(() => installToolExecutionStyle(getActiveTheme, getTranscriptRightInset));
 		cleanupPrototypePatches = () => {
 			for (let i = disposers.length - 1; i >= 0; i -= 1) {
 				try {

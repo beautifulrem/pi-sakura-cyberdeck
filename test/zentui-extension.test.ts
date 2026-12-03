@@ -684,4 +684,90 @@ test("inner prototype disposers isolate cleanup throws so tool-execution and sel
 	assert.equal(UserMessageComponent.prototype.render, origUserRender);
 });
 
+test("fullscreen auto scrollbar reserves 1 column for transcript cards and tracks live mode/setting switches", async (t) => {
+	const { initTheme, ToolExecutionComponent, UserMessageComponent } = await import("@earendil-works/pi-coding-agent");
+	const { Text } = await import("@earendil-works/pi-tui");
+	initTheme("dark");
+
+	let currentSettings: Record<string, unknown> = {};
+	let throwSettings = false;
+	const { emit } = await setup(() => {
+		if (throwSettings) throw new Error("settings unavailable");
+		return currentSettings;
+	});
+
+	writeFileSync(configFile, "{}");
+	const session = makeCtx(t);
+	const mockTui: { mode?: string; requestRender(): void; invalidate(): void } = {
+		mode: "fullscreen",
+		requestRender() {},
+		invalidate() {},
+	};
+	const theme = session.ctx.ui.theme;
+	session.ctx.ui.setFooter = (factory) => {
+		factory?.(mockTui, theme, {
+			getGitBranch: () => null,
+			getExtensionStatuses: () => new Map(),
+			onBranchChange: () => () => {},
+		});
+	};
+	t.after(() => emit("session_shutdown", {}, session.ctx));
+
+	await emit("session_start", {}, session.ctx);
+
+	const tool = new ToolExecutionComponent(
+		"read_file",
+		"call-sb",
+		{ path: "a.ts" },
+		{},
+		{
+			renderCall: () => new Text("read a.ts", 0, 0),
+			renderResult: () => new Text("result body", 0, 0),
+		},
+		{ requestRender() {} } as never,
+		"/tmp",
+	);
+	tool.updateResult({ content: [{ type: "text", text: "ok" }], isError: false } as never, false);
+	const user = new UserMessageComponent("hello scrollbar");
+
+	const topWidth = (lines: readonly string[], idx: number) => stripVTControlCharacters(lines[idx] ?? "").length;
+
+	// 1. Pi 1.7 default: fullscreen + omitted fullscreenScrollbar (defaults to "auto") -> inset 1 (59 cols)
+	assert.equal(topWidth(tool.render(60), 1), 59, "tool card reserves 1 col in fullscreen auto default");
+	assert.equal(topWidth(user.render(60), 0), 59, "user message hairline aligns at 59 cols");
+
+	// 2. fullscreenScrollbar: "always" -> Pi's ScrollView already subtracts 1, so inset 0 (60 cols)
+	currentSettings = { fullscreenScrollbar: "always" };
+	assert.equal(topWidth(tool.render(60), 1), 60, "tool card does not double-inset under always");
+	assert.equal(topWidth(user.render(60), 0), 60, "user message does not double-inset under always");
+
+	// 3. fullscreenScrollbar: "hidden" -> no scrollbar, inset 0 (60 cols)
+	currentSettings = { fullscreenScrollbar: "hidden" };
+	assert.equal(topWidth(tool.render(60), 1), 60, "tool card uses full width when scrollbar hidden");
+	assert.equal(topWidth(user.render(60), 0), 60, "user message uses full width when scrollbar hidden");
+
+	// 4. Back to explicit "auto" -> inset 1 (59 cols)
+	currentSettings = { fullscreenScrollbar: "auto" };
+	assert.equal(topWidth(tool.render(60), 1), 59);
+	assert.equal(topWidth(user.render(60), 0), 59);
+
+	// 5. Live switch to regular mode (or --tui-mode regular) overrides omitted/auto settings -> inset 0
+	mockTui.mode = "regular";
+	assert.equal(topWidth(tool.render(60), 1), 60, "regular mode uses full width");
+	assert.equal(topWidth(user.render(60), 0), 60, "regular mode user message uses full width");
+
+	// 6. Without activeTui (editor + statusLine disabled), falls back to pi.getSettings()
+	await emit("session_shutdown", {}, session.ctx);
+	writeFileSync(configFile, JSON.stringify({ features: { editor: false, statusLine: false, messageStyle: true } }));
+	t.after(() => writeFileSync(configFile, "{}"));
+	currentSettings = {};
+	await emit("session_start", {}, session.ctx);
+	assert.equal(topWidth(tool.render(60), 1), 59, "omitted settings without activeTui defaults to fullscreen auto");
+	currentSettings = { tuiMode: "regular" };
+	assert.equal(topWidth(tool.render(60), 1), 60, "tuiMode regular without activeTui uses full width");
+	throwSettings = true;
+	assert.equal(topWidth(tool.render(60), 1), 60, "throwing getSettings without activeTui fails safe to 0 inset");
+});
+
+
 

@@ -3,6 +3,37 @@
 All notable changes to pi-sakura-cyberdeck. Pi >= 1.5.0 shows new package entries
 once after updating; run `/sakura-changelog` on any supported Pi to read this file.
 
+## [1.5.5] - 2026-12-03
+
+### Highlights
+
+- **Linear sakura→sky frame gradients**: sent messages, tool cards and selector borders now flow
+  linearly from sakura pink (`#F2A7C6`) on the left to sky blue (`#9FD3F2`) on the right, with
+  sky-blue right tool rails (`│`) matching `╮` and `╯`.
+- **Fullscreen `auto` scrollbar border clearance**: tool cards and user message hairlines reserve
+  1 right-edge column under Pi's default fullscreen `auto` scrollbar so the scrollbar no longer
+  overwrites card right borders.
+
+### Fixed
+
+- **Linear sakura→sky frame gradients**: `renderSakuraFrameGradient` now delegates directly to the
+  linear sakura→sky gradient (matching the editor and header) instead of curving pink → sky → pink.
+  Tool card right vertical rails (`│`) now use sky blue (`#9FD3F2`) so `╮`, `│` and `╯` connect
+  seamlessly.
+- **Fullscreen `auto` scrollbar border clearance**: in Pi's fullscreen mode under the default
+  `fullscreenScrollbar: "auto"` setting, `ScrollView` passes full width `W` to transcript children
+  and overlays the transient scrollbar onto column `W - 1`, overwriting tool card right borders.
+  Tool cards and user message hairlines now reserve 1 right-edge column in fullscreen `"auto"` mode
+  (leaving `"always"`, `"hidden"` and `regular` mode untouched) so frames stay closed, aligned and
+  jitter-free while scrolling, with mouse hit-testing and render caches updated across live mode and
+  setting switches.
+
+### Docs
+
+- Updated README and social preview screenshots (`docs/screenshots/session.png` and
+  `docs/screenshots/social-preview.png`) to match the linear sakura→sky borders and sky-blue right
+  tool rails.
+
 ## [1.5.4] - 2026-12-03
 
 ### Highlights

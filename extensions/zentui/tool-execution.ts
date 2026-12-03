@@ -1,7 +1,7 @@
 import { type Theme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { type ColorMode, getColorMode, paintFg, type RGB } from "../shared/color";
-import { normalizeWidth, sameLines } from "../shared/tui-context";
+import { normalizeWidth, resolveRightInset, sameLines } from "../shared/tui-context";
 import { renderSakuraFrameGradient, splitGraphemes } from "./gradient";
 import { installPrototypePatch } from "./prototype-patch-registry";
 import { safeThemeFg } from "./style";
@@ -59,7 +59,8 @@ const STATUS_RGB: Record<ToolStatus, RGB> = {
 	ok: [174, 229, 197],
 	error: [255, 143, 163],
 };
-const FRAME_RGB: RGB = [242, 167, 198];
+// Right vertical rail matches the sky-blue (#9FD3F2) right end of the linear frame gradient.
+const FRAME_RGB: RGB = [159, 211, 242];
 const LEFT_RAIL = "┃ ";
 const RIGHT_RAIL = "│";
 const LEFT_COLUMNS = 2; // visible width of LEFT_RAIL
@@ -278,7 +279,10 @@ export function mapCardMouseEvent<T extends MouseEventLike>(
 	return { ...event, y, x, width: card.innerWidth, height: inner.length };
 }
 
-export function installToolExecutionStyle(getTheme?: () => Theme | undefined): Cleanup {
+export function installToolExecutionStyle(
+	getTheme?: () => Theme | undefined,
+	getRightInset?: () => number,
+): Cleanup {
 	const cards = new WeakMap<object, CardRender>();
 	const captures = new WeakMap<object, CardMouseCapture>();
 
@@ -304,7 +308,9 @@ export function installToolExecutionStyle(getTheme?: () => Theme | undefined): C
 				return Reflect.apply(predecessor, receiver, width === rawWidth ? args : [width, ...args.slice(1)]);
 			}
 
-			const innerWidth = width - RAIL_COLUMNS;
+			const rightInset = resolveRightInset(getRightInset, width, MIN_WIDTH);
+			const cardWidth = width - rightInset;
+			const innerWidth = cardWidth - RAIL_COLUMNS;
 			const inner = Reflect.apply(predecessor, receiver, [innerWidth, ...args.slice(1)]);
 			if (!Array.isArray(inner) || inner.length === 0) {
 				cards.delete(receiver as object);
@@ -323,6 +329,7 @@ export function installToolExecutionStyle(getTheme?: () => Theme | undefined): C
 			if (
 				cached &&
 				cached.width === width &&
+				cached.innerWidth === innerWidth &&
 				cached.status === status &&
 				cached.expanded === expanded &&
 				cached.name === name &&
@@ -335,7 +342,7 @@ export function installToolExecutionStyle(getTheme?: () => Theme | undefined): C
 				return cached.lines;
 			}
 
-			const card = buildCard(lines, width, status, name, stats, theme, colorMode);
+			const card = buildCard(lines, cardWidth, status, name, stats, theme, colorMode);
 			cards.set(receiver as object, {
 				width,
 				innerWidth,

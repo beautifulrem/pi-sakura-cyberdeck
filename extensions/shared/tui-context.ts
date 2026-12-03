@@ -27,6 +27,27 @@ export function normalizeWidth(width: number): number {
 }
 
 /**
+ * Resolve an optional right-edge inset (e.g. fullscreen overlay scrollbar clearance) to a
+ * non-negative integer, clamping to 0 if applying it would push width below `minWidth`.
+ */
+export function resolveRightInset(
+	getRightInset: (() => number) | undefined,
+	width: number,
+	minWidth: number,
+): number {
+	if (!getRightInset) return 0;
+	let raw: unknown;
+	try {
+		raw = getRightInset();
+	} catch {
+		return 0;
+	}
+	if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+	const inset = Math.floor(raw);
+	return width - inset >= minWidth ? inset : 0;
+}
+
+/**
  * Compare two rendered line arrays, taking an O(1) identity fast path when Pi's
  * Container/Component render cache returns the exact same array reference.
  */

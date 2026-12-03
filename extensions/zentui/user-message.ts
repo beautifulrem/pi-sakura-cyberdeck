@@ -1,7 +1,7 @@
 import { type Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { getColorMode, paintFg, type RGB } from "../shared/color";
-import { normalizeWidth, sameLines } from "../shared/tui-context";
+import { normalizeWidth, resolveRightInset, sameLines } from "../shared/tui-context";
 import type { PolishedTuiConfig } from "./config";
 import { renderSakuraFrameGradient } from "./gradient";
 import { installPrototypePatch } from "./prototype-patch-registry";
@@ -67,6 +67,7 @@ export function renderUserMessageCard(
 export function installUserMessageStyle(
 	getTheme?: () => Theme | undefined,
 	getConfig?: () => PolishedTuiConfig,
+	getRightInset?: () => number,
 ): Cleanup {
 	const cards = new WeakMap<object, UserMessageCard>();
 	return installPrototypePatch(
@@ -87,21 +88,26 @@ export function installUserMessageStyle(
 				cards.delete(receiver as object);
 				return Reflect.apply(predecessor, receiver, width === rawWidth ? args : [width, ...args.slice(1)]);
 			}
+			const rightInset = resolveRightInset(getRightInset, width, MIN_WIDTH);
+			const cardWidth = width - rightInset;
 			const config = getConfig?.();
 			const rail = railFor(config);
-			const inner = Reflect.apply(predecessor, receiver, [width - rail.columns, ...args.slice(1)]);
-			if (!Array.isArray(inner) || inner.length === 0) return inner;
+			const inner = Reflect.apply(predecessor, receiver, [cardWidth - rail.columns, ...args.slice(1)]);
+			if (!Array.isArray(inner) || inner.length === 0) {
+				cards.delete(receiver as object);
+				return inner;
+			}
 
 			const lines = inner as string[];
 			const theme = config?.colorSources?.userMessages === "theme" ? getTheme?.() : undefined;
 			// The brand frame stays gradient; colorSources.userMessages controls the rail only.
-			const border = renderSakuraFrameGradient("─".repeat(width));
+			const border = renderSakuraFrameGradient("─".repeat(cardWidth));
 			const paintedRail = rail.text
 				? theme
 					? safeThemeFg(theme, "accent", rail.text)
 					: paintFg(RAIL_RGB, rail.text)
 				: "";
-			const chromeKey = `${paintedRail}\0${border}\0${getColorMode()}`;
+			const chromeKey = `${cardWidth}\0${paintedRail}\0${border}\0${getColorMode()}`;
 			const cached = cards.get(receiver as object);
 			if (
 				cached &&
@@ -111,7 +117,7 @@ export function installUserMessageStyle(
 			) {
 				return cached.lines;
 			}
-			const card = renderUserMessageCard(lines, width, paintedRail, border);
+			const card = renderUserMessageCard(lines, cardWidth, paintedRail, border);
 			cards.set(receiver as object, { width, chromeKey, inner: lines, lines: card });
 			return card;
 		},
