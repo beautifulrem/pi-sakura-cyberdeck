@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 const VERSION_TIMEOUT_MS = 2_000;
@@ -18,13 +18,22 @@ export type RuntimeInfo = {
 	version?: string;
 };
 
-export type RuntimeReadResult = { kind: "ok"; runtime?: RuntimeInfo } | { kind: "error" };
+export type RuntimeReadResult =
+	| { kind: "ok"; runtime?: RuntimeInfo }
+	| { kind: "error" }
+	| { kind: "aborted" };
+
+export type ReadRuntimeOptions = {
+	signal?: AbortSignal;
+};
 
 type RuntimeDef = Omit<RuntimeInfo, "version"> & {
 	/** Any of these files in cwd selects the runtime (first matching runtime wins). */
 	markers: readonly string[];
 	/** One version command, run once with `cwd` set so version managers see local pins. */
 	command: string;
+	/** Fallback binaries tried only when the primary command fails with ENOENT. */
+	fallbackCommands?: readonly string[];
 	args: readonly string[];
 	pattern: RegExp;
 };
@@ -59,7 +68,7 @@ const RUNTIMES: readonly RuntimeDef[] = [
 		markers: ["bun.lock", "bun.lockb", "bunfig.toml"],
 		command: "bun",
 		args: ["--version"],
-		pattern: /^v?(\d[^\s]*)/,
+		pattern: /\bv?(\d+\.\d+\.\d+[^\s]*)/i,
 	},
 	{
 		name: "deno",
@@ -68,7 +77,7 @@ const RUNTIMES: readonly RuntimeDef[] = [
 		markers: ["deno.json", "deno.jsonc", "deno.lock"],
 		command: "deno",
 		args: ["--version"],
-		pattern: /deno\s+(\d[^\s]*)/i,
+		pattern: /deno\s+v?(\d[^\s]*)/i,
 	},
 	{
 		name: "nodejs",
@@ -77,7 +86,7 @@ const RUNTIMES: readonly RuntimeDef[] = [
 		markers: ["package.json", ".nvmrc", ".node-version"],
 		command: "node",
 		args: ["--version"],
-		pattern: /^v?(\d[^\s]*)/,
+		pattern: /\bv?(\d+\.\d+\.\d+[^\s]*)/i,
 	},
 	{
 		name: "python",
@@ -92,8 +101,9 @@ const RUNTIMES: readonly RuntimeDef[] = [
 			"setup.cfg",
 		],
 		command: PYTHON_COMMAND,
+		fallbackCommands: process.platform === "win32" ? undefined : ["python"],
 		args: ["--version"],
-		pattern: /Python\s+(\d[^\s]*)/i,
+		pattern: /Python\s+v?(\d[^\s]*)/i,
 	},
 	{
 		name: "golang",
@@ -111,7 +121,7 @@ const RUNTIMES: readonly RuntimeDef[] = [
 		markers: ["Cargo.toml", "rust-toolchain", "rust-toolchain.toml"],
 		command: "rustc",
 		args: ["--version"],
-		pattern: /rustc\s+(\d[^\s]*)/i,
+		pattern: /rustc\s+v?(\d[^\s]*)/i,
 	},
 	{
 		name: "ruby",
@@ -120,7 +130,7 @@ const RUNTIMES: readonly RuntimeDef[] = [
 		markers: ["Gemfile", ".ruby-version"],
 		command: "ruby",
 		args: ["--version"],
-		pattern: /ruby\s+(\d[^\s]*)/i,
+		pattern: /ruby\s+v?(\d[^\s]*)/i,
 	},
 	{
 		name: "java",
@@ -139,10 +149,16 @@ const runtimeInfoCache = new Map<
 	{ key: string; runtime: RuntimeInfo | undefined; retryAt?: number }
 >();
 
-function fileMtime(cwd: string, name: string): number | undefined {
+function isAbortError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const err = error as { name?: unknown; code?: unknown };
+	return err.name === "AbortError" || err.code === "ABORT_ERR";
+}
+
+async function fileMtime(cwd: string, name: string): Promise<number | undefined> {
 	try {
-		const stat = statSync(join(cwd, name), { throwIfNoEntry: false });
-		return stat ? stat.mtimeMs : undefined;
+		const fileStat = await stat(join(cwd, name));
+		return fileStat.mtimeMs;
 	} catch {
 		return undefined;
 	}
@@ -155,23 +171,73 @@ export function detectRuntime(
 	return RUNTIMES.find((runtime) => runtime.markers.some(exists));
 }
 
-function runVersion(def: Omit<RuntimeDef, "markers">, cwd: string): Promise<string | undefined> {
+type VersionCommandResult =
+	| { kind: "ok"; version: string | undefined }
+	| { kind: "enoent" }
+	| { kind: "failed" }
+	| { kind: "aborted" };
+
+function execVersionCommand(
+	command: string,
+	args: readonly string[],
+	cwd: string,
+	pattern: RegExp,
+	signal?: AbortSignal,
+): Promise<VersionCommandResult> {
+	if (signal?.aborted) return Promise.resolve({ kind: "aborted" });
 	return new Promise((resolvePromise) => {
 		execFile(
-			def.command,
-			[...def.args],
-			{ cwd, timeout: VERSION_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024 },
+			command,
+			[...args],
+			{ cwd, timeout: VERSION_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024, signal },
 			(error, stdout, stderr) => {
 				if (error) {
-					resolvePromise(undefined);
+					if (signal?.aborted || isAbortError(error)) {
+						resolvePromise({ kind: "aborted" });
+						return;
+					}
+					const code = (error as NodeJS.ErrnoException).code;
+					resolvePromise(code === "ENOENT" ? { kind: "enoent" } : { kind: "failed" });
 					return;
 				}
-				// `java -version` prints to stderr.
-				const match = `${String(stdout)}\n${String(stderr)}`.trim().match(def.pattern);
-				resolvePromise(match?.[1] ? `v${match[1]}` : undefined);
+				// Prefer stdout so a stderr deprecation/shim warning mentioning another semver
+				// cannot shadow the real version, while still supporting stderr-only tools (`java`).
+				const match = String(stdout).match(pattern) ?? String(stderr).match(pattern);
+				resolvePromise({ kind: "ok", version: match?.[1] ? `v${match[1]}` : undefined });
 			},
 		);
 	});
+}
+
+async function runVersion(
+	def: Omit<RuntimeDef, "markers">,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ kind: "ok"; version: string | undefined } | { kind: "aborted" }> {
+	const commands = def.fallbackCommands ? [def.command, ...def.fallbackCommands] : [def.command];
+	for (const command of commands) {
+		if (signal?.aborted) return { kind: "aborted" };
+		const result = await execVersionCommand(command, def.args, cwd, def.pattern, signal);
+		if (result.kind === "aborted") return { kind: "aborted" };
+		if (result.kind === "ok") return result;
+		// Only fall back when the primary executable does not exist (e.g. POSIX missing python3);
+		// a failing shim (exit 1 / timeout / EACCES) must not silently invoke another binary.
+		if (result.kind !== "enoent") return { kind: "ok", version: undefined };
+	}
+	return { kind: "ok", version: undefined };
+}
+
+function setRuntimeCache(
+	cwd: string,
+	entry: { key: string; runtime: RuntimeInfo | undefined; retryAt?: number },
+): void {
+	runtimeInfoCache.delete(cwd);
+	runtimeInfoCache.set(cwd, entry);
+	while (runtimeInfoCache.size > RUNTIME_CACHE_MAX) {
+		const oldest = runtimeInfoCache.keys().next().value;
+		if (oldest === undefined) break;
+		runtimeInfoCache.delete(oldest);
+	}
 }
 
 /**
@@ -179,41 +245,64 @@ function runVersion(def: Omit<RuntimeDef, "markers">, cwd: string): Promise<stri
  * cache key covers which marker files exist plus version-pin mtimes, so the
  * subprocess runs once per project state instead of on every refresh.
  */
-export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
-	try {
-		const seen = new Map<string, number | undefined>();
-		const mtime = (name: string) => {
-			if (!seen.has(name)) seen.set(name, fileMtime(cwd, name));
-			return seen.get(name);
-		};
-		const def = detectRuntime((name) => mtime(name) !== undefined);
-		const pins = VERSION_PIN_FILES.map((name) => `${name}:${mtime(name) ?? "-"}`).join("|");
-		const key = `${def?.name ?? "-"}|${pins}`;
-		const cached = runtimeInfoCache.get(cwd);
-		if (cached?.key === key && (cached.retryAt === undefined || Date.now() < cached.retryAt)) {
-			return { kind: "ok", runtime: cached.runtime };
-		}
+export async function readRuntimeInfo(
+	cwd: string,
+	options: ReadRuntimeOptions = {},
+): Promise<RuntimeReadResult> {
+	const signal = options.signal;
+	if (signal?.aborted) return { kind: "aborted" };
 
-		const runtime: RuntimeInfo | undefined = def
-			? {
-					name: def.name,
-					symbol: def.symbol,
-					style: def.style,
-					version: await runVersion(def, cwd),
-				}
-			: undefined;
-		runtimeInfoCache.delete(cwd);
-		// Only a successful read is kept until the project state changes.
-		const retryAt =
-			runtime && runtime.version === undefined ? Date.now() + VERSION_FAILURE_RETRY_MS : undefined;
-		runtimeInfoCache.set(cwd, { key, runtime, retryAt });
-		while (runtimeInfoCache.size > RUNTIME_CACHE_MAX) {
-			const oldest = runtimeInfoCache.keys().next().value;
-			if (oldest === undefined) break;
-			runtimeInfoCache.delete(oldest);
+	let names: string[];
+	try {
+		names = await readdir(cwd);
+	} catch (error) {
+		if (signal?.aborted || isAbortError(error)) return { kind: "aborted" };
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			runtimeInfoCache.delete(cwd);
+			return { kind: "ok", runtime: undefined };
 		}
-		return { kind: "ok", runtime };
-	} catch {
 		return { kind: "error" };
 	}
+	if (signal?.aborted) return { kind: "aborted" };
+
+	const caseInsensitive = process.platform === "win32";
+	const entrySet = new Set(caseInsensitive ? names.map((name) => name.toLowerCase()) : names);
+	const hasEntry = (name: string) => entrySet.has(caseInsensitive ? name.toLowerCase() : name);
+
+	const def = detectRuntime(hasEntry);
+	const presentPins = VERSION_PIN_FILES.filter(hasEntry);
+	const pinEntries =
+		presentPins.length > 0
+			? await Promise.all(
+					presentPins.map(async (name) => `${name}:${(await fileMtime(cwd, name)) ?? "-"}`),
+				)
+			: [];
+	if (signal?.aborted) return { kind: "aborted" };
+
+	const key = `${def?.name ?? "-"}|${pinEntries.join("|")}`;
+	const cached = runtimeInfoCache.get(cwd);
+	if (cached?.key === key && (cached.retryAt === undefined || Date.now() < cached.retryAt)) {
+		runtimeInfoCache.delete(cwd);
+		runtimeInfoCache.set(cwd, cached);
+		return { kind: "ok", runtime: cached.runtime };
+	}
+
+	let runtime: RuntimeInfo | undefined;
+	if (def) {
+		const versionResult = await runVersion(def, cwd, signal);
+		if (versionResult.kind === "aborted" || signal?.aborted) return { kind: "aborted" };
+		runtime = {
+			name: def.name,
+			symbol: def.symbol,
+			style: def.style,
+			version: versionResult.version,
+		};
+	}
+
+	// Only a successful read is kept until the project state changes.
+	const retryAt =
+		runtime && runtime.version === undefined ? Date.now() + VERSION_FAILURE_RETRY_MS : undefined;
+	setRuntimeCache(cwd, { key, runtime, retryAt });
+	return { kind: "ok", runtime };
 }

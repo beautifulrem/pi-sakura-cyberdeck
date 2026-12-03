@@ -1,68 +1,34 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { PolishedTuiConfig, SeparatorStyle } from "./config";
-import { FOOTER_FORMAT_ALIASES } from "./config";
+import { type ColorMode, getColorMode } from "../shared/color";
+import { normalizeWidth } from "../shared/tui-context";
+import {
+	FOOTER_FORMAT_ALIASES,
+	type ExtensionStatusesConfig,
+	type PolishedTuiConfig,
+} from "./config";
 import {
 	collectExtensionStatusSegments,
 	type ExtensionStatusSegment,
-	sanitizeDisplayText,
+	type ExtensionStatusSegmentsByPlacement,
 } from "./extension-status";
-import { parseFooterFormat, renderFormatSplit, stripOrphanSeparators } from "./footer-format";
+import { collectFormatVariables, parseFooterFormat } from "./footer-format";
 import {
-	buildContextDisplayLabel,
-	buildCostLabel,
-	buildSessionDurationLabel,
-	buildTokenLabel,
-	contextColorTier,
-	formatCwdLabel,
-	formatGitBranchText,
-	formatGitCommitSegment,
-	formatGitMetricsSegment,
-	formatOsLabel,
-	formatPackageVersionSegment,
-	formatRuntimeSegment,
-	formatTimeLabel,
-	formatUsernameHostLabel,
+	buildDefaultFooterContent,
+	buildFormattedFooterContent,
+	createFooterRenderContext,
+	SEPARATOR_TEXT,
+} from "./footer-segments";
+import {
 	getCachedContextUsage,
+	getCachedHomedir,
 	getUsageTotals,
+	type UsageTotals,
 } from "./format";
 import { pulsePhase, renderSakuraGradient } from "./gradient";
-import { resolveRuntimeSymbol } from "./icons";
 import type { LiveContextOverride } from "./live-context";
 import type { FooterState } from "./state";
-import { renderStyleForSource } from "./style";
-
-function styleContextSegment(
-	theme: Parameters<typeof renderStyleForSource>[0],
-	colorSource: Parameters<typeof renderStyleForSource>[1],
-	contextColor: Parameters<typeof renderStyleForSource>[2],
-	label: string,
-	asciiGauge: boolean,
-	style: string,
-): string {
-	if (!label || label === "--") {
-		return renderStyleForSource(theme, colorSource, contextColor, label || "--");
-	}
-	// Truecolor gauge already carries macaron colors; only tint the trailing text / brackets.
-	if (!asciiGauge && (style === "gauge" || style === "text+gauge")) {
-		const split = label.match(/^(\[[\s\S]*?\])(\s*)(.*)$/);
-		if (split) {
-			const [, gaugePart, gap, rest] = split;
-			const tintedRest = rest
-				? renderStyleForSource(theme, colorSource, contextColor, rest)
-				: "";
-			return `${gaugePart}${gap}${tintedRest}`;
-		}
-	}
-	return renderStyleForSource(theme, colorSource, contextColor, label);
-}
-
-const separatorText: Record<SeparatorStyle, string> = {
-	pipe: " | ",
-	dot: " · ",
-	chevron: " › ",
-	none: " ",
-};
+import { renderStyleForSource, safeThemeFg, type ThemeLike } from "./style";
 
 function joinStatusTexts(statusTexts: string[], separator: string): string {
 	return statusTexts.filter(Boolean).join(separator);
@@ -111,10 +77,81 @@ function composeBuiltInFooterContent(left: string, right: string, innerWidth: nu
 	if (rightWidth >= innerWidth) return truncateToWidth(right, innerWidth, "");
 	const leftText = truncateToWidth(left, Math.max(0, innerWidth - rightWidth - 1), "");
 	// Pad from the truncated left's real width: a wide (CJK) character may stop one column short.
-	return `${leftText}${" ".repeat(innerWidth - visibleWidth(leftText) - rightWidth)}${right}`;
+	const gap = Math.max(0, innerWidth - visibleWidth(leftText) - rightWidth);
+	return `${leftText}${" ".repeat(gap)}${right}`;
 }
 
-function composeFooterContent(
+function fitBothSideStatuses(
+	extensionLeft: string[],
+	extensionRight: string[],
+	available: number,
+	leftConnectorWidth: number,
+	rightConnectorWidth: number,
+	separator: string,
+): { leftStatus: string; rightStatus: string } {
+	let remaining = available;
+	const leftBudget = Math.max(0, Math.floor(available / 2) - leftConnectorWidth);
+	let leftStatus = fitStatusTexts(extensionLeft, leftBudget, separator);
+	remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
+
+	const rightBudget = Math.max(0, remaining - rightConnectorWidth);
+	const rightStatus = fitStatusTexts(extensionRight, rightBudget, separator);
+	remaining -= rightStatus ? rightConnectorWidth + visibleWidth(rightStatus) : 0;
+
+	// If leftStatus was empty, leftConnectorWidth was NOT yet subtracted from remaining.
+	const expandedLeftBudget = Math.max(
+		0,
+		remaining + (leftStatus ? visibleWidth(leftStatus) : -leftConnectorWidth),
+	);
+	const expandedLeftStatus = fitStatusTexts(extensionLeft, expandedLeftBudget, separator);
+	if (visibleWidth(expandedLeftStatus) > visibleWidth(leftStatus)) {
+		leftStatus = expandedLeftStatus;
+	}
+	return { leftStatus, rightStatus };
+}
+
+function fitSideStatuses(
+	extensionLeft: string[],
+	extensionRight: string[],
+	available: number,
+	leftConnectorWidth: number,
+	rightConnectorWidth: number,
+	separator: string,
+): { leftStatus: string; rightStatus: string } {
+	if (extensionLeft.length > 0 && extensionRight.length > 0) {
+		return fitBothSideStatuses(
+			extensionLeft,
+			extensionRight,
+			available,
+			leftConnectorWidth,
+			rightConnectorWidth,
+			separator,
+		);
+	}
+	if (extensionLeft.length > 0) {
+		return {
+			leftStatus: fitStatusTexts(
+				extensionLeft,
+				Math.max(0, available - leftConnectorWidth),
+				separator,
+			),
+			rightStatus: "",
+		};
+	}
+	if (extensionRight.length > 0) {
+		return {
+			leftStatus: "",
+			rightStatus: fitStatusTexts(
+				extensionRight,
+				Math.max(0, available - rightConnectorWidth),
+				separator,
+			),
+		};
+	}
+	return { leftStatus: "", rightStatus: "" };
+}
+
+export function composeFooterContent(
 	builtInLeft: string,
 	builtInRight: string,
 	extensionLeft: string[],
@@ -123,57 +160,33 @@ function composeFooterContent(
 	separator: string,
 	innerWidth: number,
 ): string {
+	const safeInnerWidth = normalizeWidth(innerWidth);
+	if (safeInnerWidth <= 0) return "";
+
 	const builtInLeftWidth = visibleWidth(builtInLeft);
 	const builtInRightWidth = visibleWidth(builtInRight);
 	const minimumGap = builtInLeft && builtInRight ? 1 : 0;
 
-	if (builtInLeftWidth + minimumGap + builtInRightWidth > innerWidth) {
-		return composeBuiltInFooterContent(builtInLeft, builtInRight, innerWidth);
+	if (builtInLeftWidth + minimumGap + builtInRightWidth > safeInnerWidth) {
+		return composeBuiltInFooterContent(builtInLeft, builtInRight, safeInnerWidth);
 	}
 
-	const available = Math.max(0, innerWidth - builtInLeftWidth - builtInRightWidth - minimumGap);
-	let remaining = available;
+	const available = Math.max(0, safeInnerWidth - builtInLeftWidth - builtInRightWidth - minimumGap);
 	const leftConnectorWidth = builtInLeft && extensionLeft.length > 0 ? visibleWidth(separator) : 0;
 	const rightConnectorWidth =
 		builtInRight && extensionRight.length > 0 ? visibleWidth(separator) : 0;
-	let leftStatus = "";
-	let rightStatus = "";
-
-	if (extensionLeft.length > 0 && extensionRight.length > 0) {
-		const leftBudget = Math.max(0, Math.floor(available / 2) - leftConnectorWidth);
-		leftStatus = fitStatusTexts(extensionLeft, leftBudget, separator);
-		remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-
-		const rightBudget = Math.max(0, remaining - rightConnectorWidth);
-		rightStatus = fitStatusTexts(extensionRight, rightBudget, separator);
-		remaining -= rightStatus ? rightConnectorWidth + visibleWidth(rightStatus) : 0;
-
-		const expandedLeftBudget = Math.max(0, remaining + visibleWidth(leftStatus));
-		const expandedLeftStatus = fitStatusTexts(extensionLeft, expandedLeftBudget, separator);
-		if (visibleWidth(expandedLeftStatus) > visibleWidth(leftStatus)) {
-			remaining += leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-			leftStatus = expandedLeftStatus;
-			remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-		}
-	} else if (extensionLeft.length > 0) {
-		leftStatus = fitStatusTexts(
-			extensionLeft,
-			Math.max(0, available - leftConnectorWidth),
-			separator,
-		);
-		remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-	} else if (extensionRight.length > 0) {
-		rightStatus = fitStatusTexts(
-			extensionRight,
-			Math.max(0, available - rightConnectorWidth),
-			separator,
-		);
-		remaining -= rightStatus ? rightConnectorWidth + visibleWidth(rightStatus) : 0;
-	}
+	const { leftStatus, rightStatus } = fitSideStatuses(
+		extensionLeft,
+		extensionRight,
+		available,
+		leftConnectorWidth,
+		rightConnectorWidth,
+		separator,
+	);
 
 	const left = appendStatusArea(builtInLeft, leftStatus, separator);
 	const right = prependStatusArea(builtInRight, rightStatus, separator);
-	const gapWidth = Math.max(0, innerWidth - visibleWidth(left) - visibleWidth(right));
+	const gapWidth = Math.max(0, safeInnerWidth - visibleWidth(left) - visibleWidth(right));
 	const middle = fitStatusTexts(extensionMiddle, gapWidth, separator);
 	const middleWidth = visibleWidth(middle);
 
@@ -202,18 +215,13 @@ export type FooterHooks = {
 	onDisposed?: () => void;
 	/** The TUI hosting this footer, for whole-screen invalidation (e.g. thought-trail toggles). */
 	onMount?: (tui: TUI) => void;
+	/** Optional pre-render hook (e.g. re-syncing color mode on mid-session /theme switches). */
+	beforeRender?: () => void;
 };
 
-/** Format variables drawn with a phase-tinted gradient, plus every alias that maps to one. */
-const GRADIENT_FORMAT_VARS = ["context", "cwd", "os"];
-const FORMAT_GRADIENT_VARS = new RegExp(
-	`\\$\\{?(?:${[
-		...GRADIENT_FORMAT_VARS,
-		...Object.keys(FOOTER_FORMAT_ALIASES).filter((alias) =>
-			GRADIENT_FORMAT_VARS.includes(FOOTER_FORMAT_ALIASES[alias] ?? ""),
-		),
-	].join("|")})\\b`,
-);
+function canonicalFormatVar(raw: string): string {
+	return Object.hasOwn(FOOTER_FORMAT_ALIASES, raw) ? FOOTER_FORMAT_ALIASES[raw]! : raw;
+}
 
 /**
  * The pulse re-renders the whole TUI 4×/s, so it is opt-in
@@ -222,9 +230,377 @@ const FORMAT_GRADIENT_VARS = new RegExp(
  */
 export function footerWantsPulse(config: PolishedTuiConfig): boolean {
 	if (!config.animations.footerPulse || config.icons.mode === "ascii") return false;
-	if (config.footerFormat) return FORMAT_GRADIENT_VARS.test(config.footerFormat);
+	if (config.footerFormat) {
+		for (const raw of collectFormatVariables(parseFooterFormat(config.footerFormat))) {
+			const canonical = canonicalFormatVar(raw);
+			if (canonical === "cwd" || canonical === "os") return true;
+			if (canonical === "context" && config.contextStyle !== "text") return true;
+		}
+		return false;
+	}
 	const segments = config.footerSegments;
 	return (segments.context && config.contextStyle !== "text") || segments.cwd || segments.os;
+}
+
+type FooterVisibility = {
+	needsContext: boolean;
+	needsUsage: boolean;
+	needsTime: boolean;
+	needsDuration: boolean;
+	needsCwd: boolean;
+};
+
+function getFooterVisibility(config: PolishedTuiConfig): FooterVisibility {
+	if (config.footerFormat) {
+		let needsContext = false;
+		let needsUsage = false;
+		let needsTime = false;
+		let needsDuration = false;
+		let needsCwd = false;
+		for (const raw of collectFormatVariables(parseFooterFormat(config.footerFormat))) {
+			const canonical = canonicalFormatVar(raw);
+			if (canonical === "context") needsContext = true;
+			else if (canonical === "tokens" || canonical === "cost") needsUsage = true;
+			else if (canonical === "time") needsTime = true;
+			else if (canonical === "session_duration") needsDuration = true;
+			else if (canonical === "cwd") needsCwd = true;
+		}
+		return { needsContext, needsUsage, needsTime, needsDuration, needsCwd };
+	}
+	const s = config.footerSegments;
+	return {
+		needsContext: s.context,
+		needsUsage: s.tokens || s.cost,
+		needsTime: s.time,
+		needsDuration: s.sessionDuration,
+		needsCwd: s.cwd,
+	};
+}
+
+function str(value: string | number | boolean | null | undefined): string {
+	return value === undefined || value === null ? "" : String(value);
+}
+
+function serializeRecord(record: Record<string, string>): string {
+	const keys = Object.keys(record);
+	if (keys.length === 0) return "";
+	keys.sort();
+	let out = "";
+	for (const key of keys) {
+		out += `${key}=${record[key]}\x1e`;
+	}
+	return out;
+}
+
+function serializeExtensionStatusConfig(cfg: ExtensionStatusesConfig): string {
+	return `${cfg.defaultPlacement}\x1f${serializeRecord(cfg.placements)}\x1f${serializeRecord(cfg.colorModes)}`;
+}
+
+function serializeFooterColors(colors: PolishedTuiConfig["colors"]): string {
+	return [
+		colors.cwd,
+		colors.gitBranch,
+		colors.gitStatus,
+		colors.contextNormal,
+		colors.contextWarning,
+		colors.contextError,
+		colors.tokens,
+		colors.cost,
+		colors.separator,
+		colors.runtimePrefix,
+		colors.extensionStatus,
+		colors.sessionDuration,
+		colors.packageVersion,
+		colors.gitCommit,
+		colors.gitMetricsAdded,
+		colors.gitMetricsDeleted,
+		colors.username,
+		colors.time,
+		colors.os,
+	].join("\x1e");
+}
+
+function serializeFooterIcons(icons: PolishedTuiConfig["icons"]): string {
+	return [
+		icons.mode,
+		icons.cwd,
+		icons.git,
+		icons.ahead,
+		icons.behind,
+		icons.diverged,
+		icons.conflicted,
+		icons.untracked,
+		icons.stashed,
+		icons.modified,
+		icons.staged,
+		icons.renamed,
+		icons.deleted,
+		icons.typechanged,
+		icons.cacheHit,
+		icons.username,
+		icons.time,
+		icons.os,
+		icons.package,
+	].join("\x1e");
+}
+
+function serializeFooterSegmentsConfig(s: PolishedTuiConfig["footerSegments"]): string {
+	return [
+		s.cwd,
+		s.gitBranch,
+		s.gitStatus,
+		s.gitCounts,
+		s.gitCommit,
+		s.gitMetrics,
+		s.runtime,
+		s.context,
+		s.tokens,
+		s.cost,
+		s.sessionDuration,
+		s.username,
+		s.time,
+		s.os,
+		s.packageVersion,
+	]
+		.map((flag) => (flag ? "1" : "0"))
+		.join("");
+}
+
+function serializeFooterConfig(config: PolishedTuiConfig): string {
+	return [
+		config.footerFormat,
+		config.separator,
+		config.contextStyle,
+		config.contextThresholds.warning,
+		config.contextThresholds.error,
+		config.pathDisplay.mode,
+		config.pathDisplay.depth,
+		config.gitBranch.maxLength,
+		config.colorSources.starship,
+		config.gitCommit.hashLength,
+		config.gitCommit.onlyDetached ? "1" : "0",
+		config.gitCommit.showTag ? "1" : "0",
+		config.gitMetrics.onlyNonzero ? "1" : "0",
+		serializeFooterSegmentsConfig(config.footerSegments),
+		serializeFooterIcons(config.icons),
+		serializeFooterColors(config.colors),
+	].join("\x1f");
+}
+
+function serializeFooterState(state: FooterState): string {
+	const commit = state.commit;
+	const metrics = state.metrics;
+	const runtime = state.runtime;
+	const pkg = state.packageVersion;
+	return [
+		str(state.branch),
+		state.ahead,
+		state.behind,
+		state.conflicted,
+		state.untracked,
+		state.stashed,
+		state.modified,
+		state.staged,
+		state.renamed,
+		state.deleted,
+		state.typechanged,
+		state.gitUnavailable ? "1" : "0",
+		str(state.gitStateLabel),
+		str(commit?.oid),
+		commit?.detached ? "1" : "0",
+		str(commit?.tag),
+		metrics ? `${metrics.added},${metrics.deleted}` : "",
+		runtime ? `${runtime.name}\x1e${runtime.symbol}\x1e${runtime.style}\x1e${str(runtime.version)}` : "",
+		pkg ? `${pkg.ecosystem}\x1e${pkg.version}` : "",
+		str(state.sessionStartEpoch),
+	].join("\x1f");
+}
+
+function serializeUsageTotals(totals: UsageTotals): string {
+	return `${totals.input},${totals.output},${totals.cacheRead},${totals.cacheWrite},${str(totals.latestCacheHitRate)},${totals.cost}`;
+}
+
+function serializeContextInputs(
+	contextUsage: ReturnType<ExtensionContext["getContextUsage"]>,
+	liveContext: LiveContextOverride | undefined,
+	modelContextWindow: number | undefined,
+): string {
+	return `${str(contextUsage?.tokens)},${str(contextUsage?.contextWindow)},${str(contextUsage?.percent)},${str(liveContext?.tokens)},${str(modelContextWindow)}`;
+}
+
+function computeTimeBucketKey(
+	vis: FooterVisibility,
+	sessionStartEpoch: number | undefined,
+	nowMs: number,
+): string {
+	let timeBucket = "";
+	if (vis.needsTime) {
+		const date = new Date(nowMs);
+		timeBucket = String(date.getHours() * 60 + date.getMinutes());
+	}
+	let durationBucket = "";
+	if (vis.needsDuration && sessionStartEpoch !== undefined) {
+		const secs = Math.max(0, Math.floor((nowMs - sessionStartEpoch) / 1000));
+		durationBucket = String(secs < 3600 ? secs : 3600 + Math.floor(secs / 60));
+	}
+	return `${timeBucket}\x1e${durationBucket}`;
+}
+
+function safeThemeStyleSample(theme: ThemeLike, method: "bold" | "italic" | "underline"): string {
+	try {
+		const fn = theme[method];
+		return typeof fn === "function" ? fn.call(theme, "x") : "";
+	} catch {
+		return "";
+	}
+}
+
+function readOptionalThemeMeta(theme: ThemeLike): string {
+	const candidate = theme as { name?: unknown; getColorMode?: () => unknown };
+	let name = "";
+	let mode = "";
+	try {
+		if (typeof candidate.name === "string") name = candidate.name;
+		if (typeof candidate.getColorMode === "function") {
+			const reported = candidate.getColorMode();
+			if (typeof reported === "string") mode = reported;
+		}
+	} catch {
+		// Ignore throwing mock getters.
+	}
+	return [
+		name,
+		mode,
+		safeThemeStyleSample(theme, "bold"),
+		safeThemeStyleSample(theme, "italic"),
+		safeThemeStyleSample(theme, "underline"),
+	].join("\x1e");
+}
+
+/**
+ * O(1) theme cache key: prefers Pi `Theme.fgAnsi` Map (automatically tracks Pi's
+ * global `theme` Proxy swaps across `/theme` without calling `theme.fg`), falling
+ * back to lightweight probes for synthetic mock themes in tests.
+ */
+function resolveThemeCacheKey(theme: ThemeLike, colorMode: string): unknown {
+	if (colorMode === "none") return "none";
+	try {
+		const fgAnsi = (theme as unknown as { fgAnsi?: unknown }).fgAnsi;
+		if (fgAnsi instanceof Map) return fgAnsi;
+	} catch {
+		// Uninitialized proxy or custom trap: fall back to safeThemeFg probes.
+	}
+	return [
+		readOptionalThemeMeta(theme),
+		safeThemeFg(theme, "accent", "x"),
+		safeThemeFg(theme, "text", "x"),
+		safeThemeFg(theme, "error", "x"),
+		safeThemeFg(theme, "warning", "x"),
+		safeThemeFg(theme, "muted", "x"),
+		safeThemeFg(theme, "success", "x"),
+		safeThemeFg(theme, "syntaxKeyword", "x"),
+		safeThemeFg(theme, "syntaxFunction", "x"),
+		safeThemeFg(theme, "dim", "x"),
+	].join("\x1f");
+}
+
+type StatusEntry = readonly [string, string];
+const EMPTY_STATUS_ENTRIES: readonly StatusEntry[] = Object.freeze([]);
+const EMPTY_EXTENSION_STATUSES: ExtensionStatusSegmentsByPlacement = Object.freeze({
+	left: [],
+	middle: [],
+	right: [],
+});
+
+function sameStatusMap(
+	statuses: ReadonlyMap<string, string>,
+	snapshot: readonly StatusEntry[],
+): boolean {
+	if (statuses.size !== snapshot.length) return false;
+	let index = 0;
+	for (const [key, value] of statuses.entries()) {
+		const entry = snapshot[index++];
+		if (!entry || entry[0] !== key || entry[1] !== value) return false;
+	}
+	return true;
+}
+
+function snapshotStatusMap(statuses: ReadonlyMap<string, string>): readonly StatusEntry[] {
+	if (statuses.size === 0) return EMPTY_STATUS_ENTRIES;
+	const entries: StatusEntry[] = [];
+	for (const [key, value] of statuses.entries()) {
+		entries.push([key, value]);
+	}
+	return entries;
+}
+
+type ExtensionStatusCache = {
+	entries: readonly StatusEntry[];
+	configKey: string;
+	colorMode: ColorMode;
+	segments: ExtensionStatusSegmentsByPlacement;
+};
+
+type FooterFrameCache =
+	| { kind: "empty"; lines: string[] }
+	| {
+			kind: "static";
+			width: number;
+			colorMode: string;
+			themeKey: unknown;
+			key: string;
+			statusEntries: readonly StatusEntry[];
+			lines: string[];
+	  };
+
+function formatLiveBranchKey(liveBranch: string | null | undefined): string {
+	if (liveBranch === undefined) return "\x01";
+	if (liveBranch === null) return "\x02";
+	return liveBranch;
+}
+
+function matchesStaticFrameCache(
+	cache: FooterFrameCache | undefined,
+	width: number,
+	colorMode: string,
+	themeKey: unknown,
+	key: string,
+	rawStatuses: ReadonlyMap<string, string>,
+): cache is Extract<FooterFrameCache, { kind: "static" }> {
+	if (cache?.kind !== "static") return false;
+	if (cache.width !== width || cache.colorMode !== colorMode) return false;
+	if (cache.themeKey !== themeKey || cache.key !== key) return false;
+	return sameStatusMap(rawStatuses, cache.statusEntries);
+}
+
+function buildStaticCwdKey(vis: FooterVisibility, config: PolishedTuiConfig, cwd: string): string {
+	if (!vis.needsCwd) return "";
+	return config.pathDisplay.mode === "full" ? `${cwd}\x1e${getCachedHomedir()}` : cwd;
+}
+
+function buildStaticFrameKey(
+	config: PolishedTuiConfig,
+	vis: FooterVisibility,
+	cwd: string,
+	liveBranch: string | null | undefined,
+	state: FooterState,
+	extStatusConfigKey: string,
+	usageTotals: UsageTotals | undefined,
+	contextUsage: ReturnType<ExtensionContext["getContextUsage"]>,
+	liveContext: LiveContextOverride | undefined,
+	modelContextWindow: number | undefined,
+	nowMs: number,
+): string {
+	return [
+		serializeFooterConfig(config),
+		buildStaticCwdKey(vis, config, cwd),
+		formatLiveBranchKey(liveBranch),
+		serializeFooterState(state),
+		extStatusConfigKey,
+		usageTotals ? serializeUsageTotals(usageTotals) : "",
+		vis.needsContext ? serializeContextInputs(contextUsage, liveContext, modelContextWindow) : "",
+		computeTimeBucketKey(vis, state.sessionStartEpoch, nowMs),
+	].join("\0");
 }
 
 export function installFooter(
@@ -234,10 +610,14 @@ export function installFooter(
 	hooks: FooterHooks,
 ): void {
 	ctx.ui.setFooter((tui, theme, footerData) => {
+		let frameCache: FooterFrameCache | undefined;
+		let extStatusCache: ExtensionStatusCache | undefined;
+
 		hooks.setRequestRender(() => tui.requestRender());
 		hooks.onMount?.(tui);
 		hooks.setExtensionStatusesGetter?.(() => footerData.getExtensionStatuses());
 		const unsubscribeBranch = footerData.onBranchChange(() => {
+			frameCache = undefined;
 			hooks.scheduleProjectRefresh();
 			tui.requestRender();
 		});
@@ -246,453 +626,100 @@ export function installFooter(
 		const syncPulse = () => {
 			const wanted = footerWantsPulse(getConfig()) && hooks.isAgentWorking();
 			if (wanted && !pulseTimer) {
+				frameCache = undefined;
 				pulseTimer = setInterval(() => tui.requestRender(), 250);
 				pulseTimer.unref?.();
 			} else if (!wanted && pulseTimer) {
 				clearInterval(pulseTimer);
 				pulseTimer = undefined;
+				frameCache = undefined;
 				tui.requestRender(); // settle on the static (cached) frame
 			}
 		};
 		hooks.setAnimationSync(syncPulse);
 		syncPulse();
 
-		return {
-			dispose: () => {
-				if (pulseTimer) clearInterval(pulseTimer);
-				pulseTimer = undefined;
-				unsubscribeBranch();
-				hooks.setRequestRender(undefined);
-				hooks.setExtensionStatusesGetter?.(undefined);
-				hooks.setAnimationSync(undefined);
-				hooks.onDisposed?.();
-			},
-			invalidate() {},
-			render(width: number): string[] {
-				if (width <= 0) return [""];
-				try {
-					return [renderFooterLine(width)];
-				} catch {
-					// A stale context after a session switch must never take the TUI down.
-					return [""];
-				}
-			},
+		const getExtensionStatuses = (
+			rawStatuses: ReadonlyMap<string, string>,
+			config: PolishedTuiConfig,
+			extStatusConfigKey: string,
+			colorMode: ColorMode,
+		): ExtensionStatusSegmentsByPlacement => {
+			if (rawStatuses.size === 0) return EMPTY_EXTENSION_STATUSES;
+			if (
+				extStatusCache &&
+				extStatusCache.colorMode === colorMode &&
+				extStatusCache.configKey === extStatusConfigKey &&
+				sameStatusMap(rawStatuses, extStatusCache.entries)
+			) {
+				return extStatusCache.segments;
+			}
+			const segments = collectExtensionStatusSegments(rawStatuses, config);
+			extStatusCache = {
+				entries: snapshotStatusMap(rawStatuses),
+				configKey: extStatusConfigKey,
+				colorMode,
+				segments,
+			};
+			return segments;
 		};
 
-		function renderFooterLine(width: number): string {
-			const config = getConfig();
+		const renderFooterLine = (
+			width: number,
+			activeTheme: ThemeLike,
+			colorMode: ColorMode,
+			config: PolishedTuiConfig,
+			liveBranch: string | null | undefined,
+			liveContext: LiveContextOverride | undefined,
+			hasContextUsage: boolean,
+			contextUsage: ReturnType<ExtensionContext["getContextUsage"]>,
+			usageTotals: UsageTotals | undefined,
+			rawStatuses: ReadonlyMap<string, string>,
+			extStatusConfigKey: string,
+			nowMs: number,
+		): string => {
 			const colorSource = config.colorSources.starship;
-			const iconMode = config.icons.mode;
 			const phase = pulseTimer ? pulsePhase() : 0;
-			const separatorRaw = separatorText[config.separator];
+			const separatorRaw = SEPARATOR_TEXT[config.separator];
 			const separator =
 				config.separator === "none"
 					? separatorRaw
 					: renderSakuraGradient(separatorRaw, phase * 0.5);
 			const innerWidth = Math.max(1, width - 2);
-			const cwdPlain = formatCwdLabel(ctx.cwd, config.icons.cwd, {
-				mode: config.pathDisplay.mode,
-				depth: config.pathDisplay.depth,
-			});
-			const cwdLabel =
-				iconMode === "ascii"
-					? renderStyleForSource(theme, colorSource, config.colors.cwd, cwdPlain)
-					: renderSakuraGradient(cwdPlain, phase * 0.25);
-			// Pi's footer data provider watches .git/HEAD itself; prefer it over our last scan.
-			const liveBranch = footerData.getGitBranch();
-			const detachedHead =
-				liveBranch === "detached" || (!liveBranch && Boolean(state.commit?.detached));
-			const branch =
-				liveBranch && liveBranch !== "detached"
-					? sanitizeDisplayText(liveBranch)
-					: detachedHead
-						? undefined
-						: state.branch;
-			const branchText = branch
-				? formatGitBranchText(branch, config.gitBranch.maxLength)
-				: undefined;
-			let contextCache: string | undefined;
-			const contextSegment = () => {
-				if (contextCache !== undefined) return contextCache;
-				const contextUsage = getCachedContextUsage(ctx);
-				const liveContext = hooks.getLiveContext?.();
-				// Pi sizes context by the routed physical model; a virtual (routed) model itself
-				// reports contextWindow 0, which `??` would keep. Prefer Pi's figure, then a real window.
-				const modelWindow = ctx.model?.contextWindow;
-				const contextWindow =
-					contextUsage?.contextWindow ??
-					(modelWindow !== undefined && modelWindow > 0 ? modelWindow : undefined);
-				const useLiveContext =
-					liveContext !== undefined && contextWindow !== undefined && contextWindow > 0;
-				const contextPercent = useLiveContext
-					? (liveContext.tokens / contextWindow) * 100
-					: contextUsage?.percent;
-				const tier = contextColorTier(contextPercent, config.contextThresholds);
-				const label = buildContextDisplayLabel({
-					percent: contextPercent,
-					contextWindow,
-					style: config.contextStyle,
-					asciiGauge: iconMode === "ascii",
-					phase,
-					tier,
-				});
-				const color =
-					tier === "error"
-						? config.colors.contextError
-						: tier === "warning"
-							? config.colors.contextWarning
-							: config.colors.contextNormal;
-				contextCache = styleContextSegment(
-					theme,
-					colorSource,
-					color,
-					label,
-					iconMode === "ascii",
-					config.contextStyle,
-				);
-				return contextCache;
-			};
-			let totalsCache: ReturnType<typeof getUsageTotals> | undefined;
-			const totals = () => {
-				totalsCache ??= getUsageTotals(ctx);
-				return totalsCache;
-			};
-			const tokensSegment = () =>
-				renderStyleForSource(
-					theme,
-					colorSource,
-					config.colors.tokens,
-					buildTokenLabel(totals(), config.icons.cacheHit),
-				);
-			const costSegment = () =>
-				renderStyleForSource(theme, colorSource, config.colors.cost, buildCostLabel(totals()));
-			const gitColor = (text: string) =>
-				renderStyleForSource(theme, colorSource, config.colors.gitBranch, text);
-			const gitStatusColor = (text: string) =>
-				renderStyleForSource(theme, colorSource, config.colors.gitStatus, text);
-			const gitIcon = config.icons.git ? gitColor(config.icons.git) : "";
-			const gitCounts = config.footerSegments.gitCounts;
-			const stashLabel =
-				state.stashed > 0
-					? gitCounts
-						? `${config.icons.stashed}${state.stashed}`
-						: config.icons.stashed
-					: "";
-			const allStatus = [
-				state.conflicted > 0 ? config.icons.conflicted : "",
-				stashLabel,
-				state.deleted > 0 ? config.icons.deleted : "",
-				state.renamed > 0 ? config.icons.renamed : "",
-				state.modified > 0 ? config.icons.modified : "",
-				state.typechanged > 0 ? config.icons.typechanged : "",
-				state.staged > 0 ? config.icons.staged : "",
-				state.untracked > 0 ? config.icons.untracked : "",
-			].join("");
-			const aheadBehind = (() => {
-				if (state.ahead > 0 && state.behind > 0) {
-					return gitCounts
-						? `${config.icons.ahead}${state.ahead}${config.icons.behind}${state.behind}`
-						: config.icons.diverged;
-				}
-				if (state.ahead > 0)
-					return gitCounts ? `${config.icons.ahead}${state.ahead}` : config.icons.ahead;
-				if (state.behind > 0)
-					return gitCounts ? `${config.icons.behind}${state.behind}` : config.icons.behind;
-				return "";
-			})();
-			const statusBlock = state.gitUnavailable
-				? gitStatusColor("[git n/a]")
-				: allStatus || aheadBehind
-					? gitStatusColor(`[${allStatus}${aheadBehind}]`)
-					: "";
-			const gitStateLabel = state.gitStateLabel ?? "";
-			const gitStateBlock = gitStateLabel ? gitStatusColor(gitStateLabel) : "";
-			const renderVariable = (name: string): string => {
-				const canonical = FOOTER_FORMAT_ALIASES[name] ?? name;
-				switch (canonical) {
-					case "cwd":
-						return cwdLabel;
-					case "git_branch":
-						return branchText
-							? gitIcon
-								? `${gitIcon} ${gitColor(branchText)}`
-								: gitColor(branchText)
-							: "";
-					case "git_status":
-						return statusBlock;
-					case "git_state":
-						return gitStateBlock;
-					case "runtime": {
-						if (!state.runtime) return "";
-						const symbol = resolveRuntimeSymbol(
-							state.runtime.name,
-							state.runtime.symbol,
-							iconMode,
-						);
-						const label = state.runtime.version ? `${symbol} ${state.runtime.version}` : symbol;
-						return renderStyleForSource(theme, colorSource, state.runtime.style, label);
-					}
-					case "session_duration":
-						return state.sessionStartEpoch
-							? renderStyleForSource(
-									theme,
-									colorSource,
-									config.colors.sessionDuration,
-									buildSessionDurationLabel(state.sessionStartEpoch),
-								)
-							: "";
-					case "username":
-						return renderStyleForSource(
-							theme,
-							colorSource,
-							config.colors.username,
-							formatUsernameHostLabel(config.icons.username),
-						);
-					case "os":
-						return iconMode === "ascii"
-							? renderStyleForSource(
-									theme,
-									colorSource,
-									config.colors.os,
-									formatOsLabel(config.icons.os, iconMode),
-								)
-							: renderSakuraGradient(
-									formatOsLabel(config.icons.os, iconMode),
-									(phase + 0.4) % 1,
-								);
-					case "time":
-						return renderStyleForSource(
-							theme,
-							colorSource,
-							config.colors.time,
-							formatTimeLabel(config.icons.time),
-						);
-					case "context":
-						return contextSegment();
-					case "tokens":
-						return tokensSegment();
-					case "cost":
-						return costSegment();
-					case "package":
-						return formatPackageVersionSegment(
-							theme,
-							state.packageVersion,
-							colorSource,
-							iconMode,
-							config.icons.package,
-							config.colors.packageVersion,
-						);
-					case "package_version":
-						return state.packageVersion?.version
-							? renderStyleForSource(
-									theme,
-									colorSource,
-									config.colors.packageVersion,
-									state.packageVersion.version,
-								)
-							: "";
-					case "sep":
-						return renderStyleForSource(
-							theme,
-							colorSource,
-							config.colors.separator,
-							separatorText[config.separator],
-						);
-					case "git_commit":
-						return formatGitCommitSegment(
-							theme,
-							state.commit,
-							config.gitCommit,
-							colorSource,
-							config.colors.gitCommit,
-						);
-					case "git_tag":
-						return config.gitCommit.showTag && state.commit?.tag
-							? renderStyleForSource(
-									theme,
-									colorSource,
-									config.colors.gitCommit,
-									state.commit.tag,
-								)
-							: "";
-					case "git_metrics":
-						return formatGitMetricsSegment(
-							theme,
-							state.metrics,
-							config.gitMetrics,
-							colorSource,
-							config.colors.gitMetricsAdded,
-							config.colors.gitMetricsDeleted,
-						);
-					case "git_added":
-						return state.metrics
-							? renderStyleForSource(
-									theme,
-									colorSource,
-									config.colors.gitMetricsAdded,
-									`+${state.metrics.added}`,
-								)
-							: "";
-					case "git_deleted":
-						return state.metrics
-							? renderStyleForSource(
-									theme,
-									colorSource,
-									config.colors.gitMetricsDeleted,
-									`−${state.metrics.deleted}`,
-								)
-							: "";
-					default:
-						return "";
-				}
-			};
-			const branchParts: string[] = [];
-			if (config.footerSegments.gitBranch) {
-				if (branchText) {
-					branchParts.push("on", gitIcon, gitColor(branchText));
-				} else if (detachedHead) {
-					// `HEAD` uses git-branch style; `(hash)` uses git-commit style
-					// (bold green) per Starship `git_commit` format.
-					branchParts.push("on", gitIcon, gitColor("HEAD"));
-					if (config.footerSegments.gitCommit && state.commit?.oid) {
-						const shortHash = state.commit.oid.slice(0, config.gitCommit.hashLength);
-						const tag = config.gitCommit.showTag && state.commit.tag ? state.commit.tag : "";
-						const inner = [shortHash, tag].filter(Boolean).join(" ");
-						branchParts.push(
-							renderStyleForSource(theme, colorSource, config.colors.gitCommit, `(${inner})`),
-						);
-					}
-				}
-			}
-			const gitStatusParts = config.footerSegments.gitStatus && statusBlock ? [statusBlock] : [];
-			const showGitState = config.footerSegments.gitBranch || config.footerSegments.gitStatus;
-			const gitStateParts = showGitState && gitStateBlock ? [gitStateBlock] : [];
-			const branchLabel = [...branchParts, ...gitStatusParts, ...gitStateParts]
-				.filter(Boolean)
-				.join(" ");
-			const runtimeLabel = config.footerSegments.runtime
-				? formatRuntimeSegment(
-						theme,
-						state.runtime,
-						config.colors.runtimePrefix,
-						colorSource,
-						iconMode,
-					)
-				: "";
-			const packageVersionLabel = config.footerSegments.packageVersion
-				? formatPackageVersionSegment(
-						theme,
-						state.packageVersion,
-						colorSource,
-						iconMode,
-						config.icons.package,
-						config.colors.packageVersion,
-					)
-				: "";
-			// Skip standalone gitCommit when hash is already folded into the
-			// branch display on detached HEAD.
-			const hashFoldedIntoBranch = detachedHead && config.footerSegments.gitBranch;
-			const gitCommitLabel =
-				config.footerSegments.gitCommit && !hashFoldedIntoBranch
-					? formatGitCommitSegment(
-							theme,
-							state.commit,
-							config.gitCommit,
-							colorSource,
-							config.colors.gitCommit,
-						)
-					: "";
-			const gitMetricsLabel = config.footerSegments.gitMetrics
-				? formatGitMetricsSegment(
-						theme,
-						state.metrics,
-						config.gitMetrics,
-						colorSource,
-						config.colors.gitMetricsAdded,
-						config.colors.gitMetricsDeleted,
-					)
-				: "";
 
-			const sessionDurationSegment = (() => {
-				if (!config.footerSegments.sessionDuration || !state.sessionStartEpoch) return "";
-				const timeLabel = buildSessionDurationLabel(state.sessionStartEpoch);
-				const prefix = renderStyleForSource(theme, colorSource, "", "up for");
-				const time = renderStyleForSource(
-					theme,
-					colorSource,
-					config.colors.sessionDuration,
-					timeLabel,
-				);
-				return `${prefix} ${time}`;
-			})();
-			const usernameSegment = config.footerSegments.username
-				? renderStyleForSource(
-						theme,
-						colorSource,
-						config.colors.username,
-						formatUsernameHostLabel(config.icons.username),
-					)
-				: "";
-			const osPlain = formatOsLabel(config.icons.os, iconMode);
-			const osSegment = config.footerSegments.os
-				? iconMode === "ascii"
-					? renderStyleForSource(theme, colorSource, config.colors.os, osPlain)
-					: renderSakuraGradient(osPlain, (phase + 0.4) % 1)
-				: "";
-			const left = [
-				osSegment,
-				usernameSegment,
-				config.footerSegments.cwd ? cwdLabel : "",
-				branchLabel,
-				gitCommitLabel,
-				gitMetricsLabel,
-				packageVersionLabel,
-				runtimeLabel,
-				sessionDurationSegment,
-			]
-				.filter(Boolean)
-				.join(" ");
-
-			const timeSegment = config.footerSegments.time
-				? renderStyleForSource(
-						theme,
-						colorSource,
-						config.colors.time,
-						formatTimeLabel(config.icons.time),
-					)
-				: "";
-			const right = [
-				config.footerSegments.context ? contextSegment() : "",
-				config.footerSegments.tokens ? tokensSegment() : "",
-				config.footerSegments.cost ? costSegment() : "",
-				timeSegment,
-			]
-				.filter(Boolean)
-				.join(separator);
-
-			let contentLeft = left;
-			let contentMiddle = "";
-			let contentRight = right;
-			if (config.footerFormat) {
-				const {
-					left: fmtLeft,
-					middle: fmtMiddle,
-					right: fmtRight,
-				} = renderFormatSplit(parseFooterFormat(config.footerFormat), renderVariable);
-				const glyph = separatorRaw.trim();
-				contentLeft = stripOrphanSeparators(fmtLeft, glyph);
-				contentMiddle = stripOrphanSeparators(fmtMiddle, glyph);
-				contentRight = stripOrphanSeparators(fmtRight, glyph);
-			}
-
-			const extensionStatuses = collectExtensionStatusSegments(
-				footerData.getExtensionStatuses(),
+			const rc = createFooterRenderContext({
+				ctx,
+				theme: activeTheme,
+				state,
 				config,
+				liveBranch,
+				liveContext,
+				contextUsage,
+				hasContextUsage,
+				usageTotals,
+				phase,
+				separator,
+				separatorRaw,
+				nowMs,
+			});
+			const {
+				left: contentLeft,
+				middle: contentMiddle,
+				right: contentRight,
+			} = config.footerFormat
+				? buildFormattedFooterContent(rc)
+				: buildDefaultFooterContent(rc);
+
+			const extensionStatuses = getExtensionStatuses(
+				rawStatuses,
+				config,
+				extStatusConfigKey,
+				colorMode,
 			);
 			const renderExtensionStatus = (segment: ExtensionStatusSegment) =>
 				segment.colorMode === "original"
 					? segment.text
-					: renderStyleForSource(theme, colorSource, config.colors.extensionStatus, segment.text);
+					: renderStyleForSource(activeTheme, colorSource, config.colors.extensionStatus, segment.text);
 			const extensionMiddleSegments = extensionStatuses.middle.map(renderExtensionStatus);
 			const middleSegments = contentMiddle
 				? [contentMiddle, ...extensionMiddleSegments]
@@ -708,6 +735,122 @@ export function installFooter(
 			);
 			const body = width > 2 ? ` ${truncateToWidth(content, width - 2, "")} ` : content;
 			return truncateToWidth(body, width, "");
-		}
+		};
+
+		const renderStaticOrCached = (safeWidth: number): string[] => {
+			hooks.beforeRender?.();
+			const colorMode = getColorMode();
+			const activeTheme = (ctx.ui as { theme?: ThemeLike } | undefined)?.theme ?? theme;
+			const config = getConfig();
+			const rawStatuses = footerData.getExtensionStatuses();
+			const extStatusConfigKey =
+				rawStatuses.size > 0 ? serializeExtensionStatusConfig(config.extensionStatuses) : "";
+			const liveBranch = footerData.getGitBranch();
+			const vis = getFooterVisibility(config);
+			const nowMs = vis.needsTime || vis.needsDuration ? Date.now() : 0;
+			const liveContext = vis.needsContext ? hooks.getLiveContext?.() : undefined;
+
+			if (pulseTimer !== undefined) {
+				frameCache = undefined;
+				return [
+					renderFooterLine(
+						safeWidth,
+						activeTheme,
+						colorMode,
+						config,
+						liveBranch,
+						liveContext,
+						false,
+						undefined,
+						undefined,
+						rawStatuses,
+						extStatusConfigKey,
+						nowMs,
+					),
+				];
+			}
+
+			const themeKey = resolveThemeCacheKey(activeTheme, colorMode);
+			const usageTotals = vis.needsUsage ? getUsageTotals(ctx) : undefined;
+			const contextUsage = vis.needsContext ? getCachedContextUsage(ctx) : undefined;
+			const key = buildStaticFrameKey(
+				config,
+				vis,
+				ctx.cwd,
+				liveBranch,
+				state,
+				extStatusConfigKey,
+				usageTotals,
+				contextUsage,
+				liveContext,
+				ctx.model?.contextWindow,
+				nowMs,
+			);
+
+			if (matchesStaticFrameCache(frameCache, safeWidth, colorMode, themeKey, key, rawStatuses)) {
+				return frameCache.lines;
+			}
+
+			const lines = [
+				renderFooterLine(
+					safeWidth,
+					activeTheme,
+					colorMode,
+					config,
+					liveBranch,
+					liveContext,
+					vis.needsContext,
+					contextUsage,
+					usageTotals,
+					rawStatuses,
+					extStatusConfigKey,
+					nowMs,
+				),
+			];
+			frameCache = {
+				kind: "static",
+				width: safeWidth,
+				colorMode,
+				themeKey,
+				key,
+				statusEntries: snapshotStatusMap(rawStatuses),
+				lines,
+			};
+			return lines;
+		};
+
+		return {
+			dispose: () => {
+				if (pulseTimer) clearInterval(pulseTimer);
+				pulseTimer = undefined;
+				frameCache = undefined;
+				extStatusCache = undefined;
+				unsubscribeBranch();
+				hooks.setRequestRender(undefined);
+				hooks.setExtensionStatusesGetter?.(undefined);
+				hooks.setAnimationSync(undefined);
+				hooks.onDisposed?.();
+			},
+			invalidate() {
+				frameCache = undefined;
+				extStatusCache = undefined;
+			},
+			render(width: number): string[] {
+				const safeWidth = normalizeWidth(width);
+				if (safeWidth <= 0) {
+					if (frameCache?.kind === "empty") return frameCache.lines;
+					const lines = [""];
+					frameCache = { kind: "empty", lines };
+					return lines;
+				}
+				try {
+					return renderStaticOrCached(safeWidth);
+				} catch {
+					// A stale context after a session switch must never take the TUI down.
+					frameCache = undefined;
+					return [""];
+				}
+			},
+		};
 	});
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,14 +7,20 @@ import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { getColorMode, setColorMode } from "../extensions/shared/color";
 import { defaultConfig, mergeConfig, type PolishedTuiConfig } from "../extensions/zentui/config";
-import { installFooter } from "../extensions/zentui/footer";
+import { composeFooterContent, installFooter } from "../extensions/zentui/footer";
 import { invalidateSessionCaches } from "../extensions/zentui/format";
 import { emptyGitStatus } from "../extensions/zentui/git";
 import { createInitialState } from "../extensions/zentui/state";
 
-function makeFooter(config: PolishedTuiConfig, options: { cwdName?: string; branch?: string } = {}) {
+function makeFooter(
+	t: { after: (fn: () => void) => void },
+	config: PolishedTuiConfig,
+	options: { cwdName?: string; branch?: string } = {},
+) {
 	invalidateSessionCaches();
-	const cwd = join(mkdtempSync(join(tmpdir(), "zentui-followup-footer-")), options.cwdName ?? "pi-sakura-cyberdeck");
+	const root = mkdtempSync(join(tmpdir(), "zentui-followup-footer-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, options.cwdName ?? "pi-sakura-cyberdeck");
 	mkdirSync(cwd, { recursive: true });
 	let footer: { render(width: number): string[]; dispose?(): void } | undefined;
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
@@ -39,6 +45,7 @@ function makeFooter(config: PolishedTuiConfig, options: { cwdName?: string; bran
 		isAgentWorking: () => false,
 		setAnimationSync() {},
 	});
+	t.after(() => footer?.dispose?.());
 	return footer!;
 }
 
@@ -59,12 +66,12 @@ const CASES: [string, PolishedTuiConfig, { cwdName?: string; branch?: string }][
 	["CJK on both sides", mergeConfig({ footerFormat: "$branch$fill$cwd $tokens" }), { cwdName: "樱花赛博甲板项目目录", branch: "功能分支名称" }],
 ];
 
-test("narrow footers keep the right side whole and truncate the left into the rest", () => {
+test("narrow footers keep the right side whole and truncate the left into the rest", (t) => {
 	const previous = getColorMode();
 	setColorMode("truecolor");
 	try {
 		for (const [name, config, options] of CASES) {
-			const footer = makeFooter(config, options);
+			const footer = makeFooter(t, config, options);
 			const { left, right, rawRight } = wideParts(footer.render(300)[0]!);
 			const rightWidth = visibleWidth(right);
 			for (const width of [25, 40, 60, 120]) {
@@ -95,12 +102,37 @@ test("narrow footers keep the right side whole and truncate the left into the re
 	}
 });
 
-test("right-only footer formats are not blank at 25 columns", () => {
-	const footer = makeFooter(mergeConfig({ contextStyle: "text", footerFormat: "$fill$context $tokens $cost" }));
+test("right-only footer formats are not blank at 25 columns", (t) => {
+	const footer = makeFooter(t, mergeConfig({ contextStyle: "text", footerFormat: "$fill$context $tokens $cost" }));
 	const line = stripVTControlCharacters(footer.render(25)[0]!);
 	assert.equal(line, "   25%/200k ↑0 ↓0 $0.000 ");
 	assert.equal(visibleWidth(line), 25);
-	const gauge = stripVTControlCharacters(makeFooter(mergeConfig({ footerFormat: "$fill$context $tokens $cost" })).render(25)[0]!);
+	const gauge = stripVTControlCharacters(makeFooter(t, mergeConfig({ footerFormat: "$fill$context $tokens $cost" })).render(25)[0]!);
 	assert.ok(gauge.startsWith(" [███░░░░░░░] 25%/200k"), gauge);
 	assert.ok(visibleWidth(gauge) <= 25);
+});
+
+test("composeFooterContent never overflows innerWidth when expanding empty left extension budget", () => {
+	const builtInLeft = "LEFT";
+	const builtInRight = "RIGHT";
+	const separator = " › ";
+	for (let innerWidth = 10; innerWidth <= 60; innerWidth++) {
+		const content = composeFooterContent(
+			builtInLeft,
+			builtInRight,
+			["LLLL", "EXTRA"],
+			["MID"],
+			["RRRRRRRR"],
+			separator,
+			innerWidth,
+		);
+		assert.ok(
+			visibleWidth(content) <= innerWidth,
+			`width=${innerWidth}: rendered ${visibleWidth(content)} > ${innerWidth} (${JSON.stringify(content)})`,
+		);
+		assert.ok(
+			content.endsWith(builtInRight),
+			`width=${innerWidth}: builtInRight must stay intact (${JSON.stringify(content)})`,
+		);
+	}
 });

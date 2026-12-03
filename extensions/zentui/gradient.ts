@@ -1,6 +1,8 @@
-import { fgAnsi, getColorMode, paintFg } from "../shared/color";
+import { fgAnsi, getColorMode, paintFg, type RGB } from "../shared/color";
+import { mixRgb, normalizeWidth, sampleGradientStops } from "../shared/tui-context";
 
-export type RGB = readonly [number, number, number];
+export type { RGB } from "../shared/color";
+export { mixRgb as mix } from "../shared/tui-context";
 
 export const SAKURA_MACARON_GRADIENT = "sakura-macaron-gradient";
 const SAKURA_MACARON_STOPS: readonly RGB[] = [
@@ -12,42 +14,28 @@ const SAKURA_MACARON_STOPS: readonly RGB[] = [
 ];
 
 const RESET = "\x1b[0m";
+const FG_RESET = "\x1b[39m";
 const GRADIENT_CACHE_LIMIT = 256;
+const GAUGE_CACHE_LIMIT = 64;
 /** LRU of static (phase 0) gradients; animated frames are never cached. */
 const gradientCache = new Map<string, string>();
 let gradientCacheMode = getColorMode();
+/** Dedicated LRU of static (phase 0) gauges so gradientCacheSize() semantics stay untouched. */
+const gaugeCache = new Map<string, string>();
+let gaugeCacheMode = getColorMode();
 
 /** Soft period for footer shimmer / pulse (ms). */
 const FOOTER_PULSE_PERIOD_MS = 1800;
 
-export function mix(from: RGB, to: RGB, amount: number): RGB {
-	const t = Math.max(0, Math.min(1, amount));
-	return [
-		Math.round(from[0] + (to[0] - from[0]) * t),
-		Math.round(from[1] + (to[1] - from[1]) * t),
-		Math.round(from[2] + (to[2] - from[2]) * t),
-	];
-}
-
 /** Continuous 0..1 phase from wall clock. */
 export function pulsePhase(now = Date.now(), periodMs = FOOTER_PULSE_PERIOD_MS): number {
-	const p = periodMs > 0 ? periodMs : FOOTER_PULSE_PERIOD_MS;
-	return (((now % p) + p) % p) / p;
-}
-
-function sampleStops(stops: readonly RGB[], position: number, phase = 0): RGB {
-	// Keep phase shimmer as a true 0..1 wrap; bare position=1 must hit the last stop.
-	const clamped = Math.max(0, Math.min(1, position));
-	const normalized = phase === 0 ? clamped : (((clamped + phase) % 1) + 1) % 1;
-	const scaled = normalized * (stops.length - 1);
-	const index = Math.min(stops.length - 2, Math.floor(scaled));
-	const from = stops[index] ?? stops[0] ?? [242, 167, 198];
-	const to = stops[index + 1] ?? from;
-	return mix(from, to, scaled - index);
+	const p = Number.isFinite(periodMs) && periodMs > 0 ? periodMs : FOOTER_PULSE_PERIOD_MS;
+	const safeNow = Number.isFinite(now) ? now : 0;
+	return (((safeNow % p) + p) % p) / p;
 }
 
 function sampleSakuraGradient(position: number, phase = 0): RGB {
-	return sampleStops(SAKURA_MACARON_STOPS, position, phase);
+	return sampleGradientStops(SAKURA_MACARON_STOPS, position, phase);
 }
 
 const graphemeSegmenter =
@@ -86,22 +74,55 @@ function cacheSet(key: string, value: string): void {
 	gradientCache.set(key, value);
 }
 
+function gaugeCacheGet(key: string, mode: ReturnType<typeof getColorMode>): string | undefined {
+	if (mode !== gaugeCacheMode) {
+		gaugeCache.clear();
+		gaugeCacheMode = mode;
+		return undefined;
+	}
+	const cached = gaugeCache.get(key);
+	if (cached !== undefined) {
+		gaugeCache.delete(key);
+		gaugeCache.set(key, cached);
+	}
+	return cached;
+}
+
+function gaugeCacheSet(key: string, value: string): void {
+	if (gaugeCache.size >= GAUGE_CACHE_LIMIT) {
+		const oldest = gaugeCache.keys().next().value;
+		if (oldest !== undefined) gaugeCache.delete(oldest);
+	}
+	gaugeCache.set(key, value);
+}
+
 /** Test helper: current number of cached gradient strings. */
 export function gradientCacheSize(): number {
 	return gradientCache.size;
 }
 
 function paintPositions(text: string, colorAt: (position: number) => RGB, reset = true): string {
-	if (getColorMode() === "none") return text;
+	const mode = getColorMode();
+	if (mode === "none") return text;
 	const chars = splitGraphemes(text);
 	if (chars.length === 0) return text;
 	const span = Math.max(1, chars.length - 1);
 	let rendered = "";
+	let lastAnsi = "";
 	for (let index = 0; index < chars.length; index++) {
 		const char = chars[index] ?? "";
-		rendered += char === " " ? char : `${fgAnsi(colorAt(index / span))}${char}`;
+		if (char === " ") {
+			rendered += char;
+			continue;
+		}
+		const ansi = fgAnsi(colorAt(index / span), mode);
+		if (ansi !== lastAnsi) {
+			rendered += ansi;
+			lastAnsi = ansi;
+		}
+		rendered += char;
 	}
-	return reset ? `${rendered}${RESET}` : rendered;
+	return reset && lastAnsi ? `${rendered}${RESET}` : rendered;
 }
 
 /**
@@ -109,18 +130,25 @@ function paintPositions(text: string, colorAt: (position: number) => RGB, reset 
  * the line (e.g. a colored rail followed by body text).
  */
 export function renderSakuraGradientOpen(text: string): string {
-	if (!text) return text;
-	return paintPositions(text, (pos) => sampleSakuraGradient(pos), false);
+	if (!text || getColorMode() === "none") return text;
+	const cacheKey = `\0open\0${text}`;
+	const cached = cacheGet(cacheKey);
+	if (cached !== undefined) return cached;
+	const rendered = paintPositions(text, (pos) => sampleSakuraGradient(pos), false);
+	cacheSet(cacheKey, rendered);
+	return rendered;
 }
 
 /** Render Sakura → sky gradient. Optional phase shifts the stops for shimmer. */
 export function renderSakuraGradient(text: string, phase = 0): string {
-	if (!text) return text;
-	if (phase !== 0) return paintPositions(text, (pos) => sampleSakuraGradient(pos, phase));
-	const cached = cacheGet(text);
+	if (!text || getColorMode() === "none") return text;
+	const safePhase = Number.isFinite(phase) ? phase : 0;
+	if (safePhase !== 0) return paintPositions(text, (pos) => sampleSakuraGradient(pos, safePhase));
+	const cacheKey = `\0lin\0${text}`;
+	const cached = cacheGet(cacheKey);
 	if (cached !== undefined) return cached;
 	const rendered = paintPositions(text, (pos) => sampleSakuraGradient(pos));
-	cacheSet(text, rendered);
+	cacheSet(cacheKey, rendered);
 	return rendered;
 }
 
@@ -129,7 +157,7 @@ export function renderSakuraGradient(text: string, phase = 0): string {
  * Avoids the linear L→R look where the right corner jumps to sky cyan.
  */
 export function renderSakuraFrameGradient(text: string): string {
-	if (!text) return text;
+	if (!text || getColorMode() === "none") return text;
 	const cacheKey = `\0frame\0${text}`;
 	const cached = cacheGet(cacheKey);
 	if (cached !== undefined) return cached;
@@ -157,25 +185,47 @@ export function renderMacaronGauge(
 	width = 10,
 	options: { phase?: number; tier?: GaugeTier } = {},
 ): string {
-	const cells = Math.max(1, Math.floor(width));
+	const cells = Math.max(1, normalizeWidth(width));
 	const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
 	const filled = Math.round((clamped / 100) * cells);
-	const phase = options.phase ?? 0;
-	const tier = options.tier ?? "normal";
-	let body = "";
-	for (let i = 0; i < cells; i++) {
-		if (i >= filled) {
-			body += paintFg(GAUGE_TRACK, "░");
-			continue;
-		}
-		const base =
-			tier === "warning"
-				? WARNING_FILL
-				: tier === "error"
-					? ERROR_FILL
-					: sampleSakuraGradient(cells <= 1 ? 0 : i / Math.max(1, filled - 1), phase * 0.2);
-		const wave = 0.5 + 0.5 * Math.sin((i / cells + phase) * Math.PI * 2);
-		body += paintFg(mix(base, [255, 252, 250], wave * 0.15), "█");
+	const mode = getColorMode();
+	if (mode === "none") return `${"█".repeat(filled)}${"░".repeat(cells - filled)}`;
+
+	const phase =
+		typeof options.phase === "number" && Number.isFinite(options.phase) ? options.phase : 0;
+	const safeTier: GaugeTier =
+		options.tier === "warning" || options.tier === "error" ? options.tier : "normal";
+
+	const cacheKey = phase === 0 ? `${cells}\0${filled}\0${safeTier}` : undefined;
+	if (cacheKey !== undefined) {
+		const cached = gaugeCacheGet(cacheKey, mode);
+		if (cached !== undefined) return cached;
 	}
+
+	let body = "";
+	if (filled > 0) {
+		let lastAnsi = "";
+		for (let i = 0; i < filled; i++) {
+			const base =
+				safeTier === "warning"
+					? WARNING_FILL
+					: safeTier === "error"
+						? ERROR_FILL
+						: sampleSakuraGradient(cells <= 1 ? 0 : i / Math.max(1, filled - 1), phase * 0.2);
+			const wave = 0.5 + 0.5 * Math.sin((i / cells + phase) * Math.PI * 2);
+			const ansi = fgAnsi(mixRgb(base, [255, 252, 250], wave * 0.15), mode);
+			if (ansi !== lastAnsi) {
+				body += ansi;
+				lastAnsi = ansi;
+			}
+			body += "█";
+		}
+		if (lastAnsi) body += FG_RESET;
+	}
+	if (cells > filled) {
+		body += paintFg(GAUGE_TRACK, "░".repeat(cells - filled), mode);
+	}
+
+	if (cacheKey !== undefined) gaugeCacheSet(cacheKey, body);
 	return body;
 }

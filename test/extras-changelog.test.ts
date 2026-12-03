@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import type { Keybinding, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import sakuraChangelog, { parseChangelog, renderChangelogLines } from "../extensions/changelog/index";
 
 const shipped = () => parseChangelog(readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8"));
@@ -57,20 +58,49 @@ test("inline code needs a closing run of the same length; literal ``` survives",
 	assert.match(text, /the ``` fences use the accent pink \(mdCodeBlockBorder\) and body text the soft lilac \(mdCodeBlock\)\./);
 });
 
-function openViewer(rows: { value: number }) {
+type ViewerLike = {
+	capturesViewportInput?: boolean;
+	render(width: number): string[];
+	handleInput(data: string): void;
+	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+};
+
+function openViewerWith(
+	rows: { value: number },
+	keybindings: unknown = {},
+): Promise<{ viewer: ViewerLike; renderRequests: () => number; doneCalled: () => number }> {
 	let handler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
 	sakuraChangelog({ registerCommand: (_name: string, options: { handler: typeof handler }) => void (handler = options.handler) } as never);
-	let viewer: { render(width: number): string[]; handleInput(data: string): void } | undefined;
-	const tui = { terminal: { get rows() { return rows.value; } }, requestRender: () => {} };
+	let viewer: ViewerLike | undefined;
+	let renderRequests = 0;
+	let doneCalled = 0;
+	const tui = {
+		terminal: { get rows() { return rows.value; } },
+		requestRender: () => {
+			renderRequests += 1;
+		},
+	};
 	const ctx = {
 		mode: "tui",
 		hasUI: true,
 		ui: {
 			notify: () => {},
-			custom: async (factory: (...args: unknown[]) => typeof viewer) => void (viewer = factory(tui, plain, {}, () => {})),
+			custom: async (factory: (...args: unknown[]) => ViewerLike) => {
+				viewer = factory(tui, plain, keybindings, () => {
+					doneCalled += 1;
+				});
+			},
 		},
 	};
-	return handler!("", ctx).then(() => viewer!);
+	return handler!("", ctx).then(() => ({
+		viewer: viewer!,
+		renderRequests: () => renderRequests,
+		doneCalled: () => doneCalled,
+	}));
+}
+
+function openViewer(rows: { value: number }) {
+	return openViewerWith(rows, {}).then((res) => res.viewer);
 }
 
 function footerRange(lines: string[]) {
@@ -100,4 +130,105 @@ test("viewer fills a taller page after the terminal grows", async () => {
 	const tall = footerRange(viewer.render(100));
 	assert.equal(tall.end, tall.total);
 	assert.equal(tall.body.length, 40, "page size grew to 40 rows, all of them filled");
+});
+
+test("viewer captures viewport input, honors custom Pi keybindings, and falls back when keybindings omit matches()", async () => {
+	const customKb = {
+		matches(data: string, binding: Keybinding): boolean {
+			if (binding === "tui.select.down") return data === "N";
+			if (binding === "tui.select.up") return data === "P";
+			if (binding === "tui.select.pageDown") return data === "D";
+			if (binding === "tui.select.pageUp") return data === "U";
+			if (binding === "tui.select.cancel") return data === "X";
+			return false;
+		},
+	};
+	const { viewer, renderRequests, doneCalled } = await openViewerWith({ value: 20 }, customKb);
+	assert.equal(viewer.capturesViewportInput, true);
+	viewer.render(80);
+
+	// Custom keybindings scroll line/page and emit render only when offset changes.
+	viewer.handleInput("N");
+	assert.equal(footerRange(viewer.render(80)).start, 2);
+	viewer.handleInput("D");
+	assert.equal(footerRange(viewer.render(80)).start, 14);
+	viewer.handleInput("U");
+	assert.equal(footerRange(viewer.render(80)).start, 2);
+	viewer.handleInput("P");
+	assert.equal(footerRange(viewer.render(80)).start, 1);
+
+	// Vim / pager keys remain active alongside custom keybindings.
+	viewer.handleInput("j");
+	assert.equal(footerRange(viewer.render(80)).start, 2);
+	viewer.handleInput("k");
+	assert.equal(footerRange(viewer.render(80)).start, 1);
+	viewer.handleInput(" ");
+	assert.equal(footerRange(viewer.render(80)).start, 13);
+	viewer.handleInput("g");
+	assert.equal(footerRange(viewer.render(80)).start, 1);
+	const beforeNoop = renderRequests();
+	viewer.handleInput("P");
+	assert.equal(renderRequests(), beforeNoop, "scrolling past top does not request redundant render");
+
+	// Custom cancel key closes viewer.
+	viewer.handleInput("X");
+	assert.equal(doneCalled(), 1);
+
+	// Empty keybindings fallback still supports standard keys and ctrl+c.
+	const fallback = await openViewerWith({ value: 20 }, {});
+	fallback.viewer.render(80);
+	fallback.viewer.handleInput("\x1b[B"); // down arrow
+	assert.equal(footerRange(fallback.viewer.render(80)).start, 2);
+	fallback.viewer.handleInput("\x03"); // ctrl+c
+	assert.equal(fallback.doneCalled(), 1);
+});
+
+test("viewer handles wheel scrolling with overscroll containment and leaves non-wheel events for text selection", async () => {
+	const { viewer, renderRequests } = await openViewerWith({ value: 20 });
+	viewer.render(80);
+	const baseEvent: TuiMouseEvent = {
+		type: "wheel",
+		button: "none",
+		x: 5,
+		y: 5,
+		screenX: 5,
+		screenY: 5,
+		width: 80,
+		height: 15,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	};
+
+	// Overscroll at top contains wheel without requesting render.
+	const atTop = viewer.handleMouse?.({ ...baseEvent, wheelDelta: -3 });
+	assert.deepEqual(atTop, { handled: true, render: false });
+	assert.equal(renderRequests(), 0);
+
+	// Wheel down scrolls by 3 lines and requests render.
+	const down = viewer.handleMouse?.({ ...baseEvent, wheelDelta: 3 });
+	assert.deepEqual(down, { handled: true, render: true });
+	assert.equal(renderRequests(), 1);
+	assert.equal(footerRange(viewer.render(80)).start, 4);
+
+	// Wheel up returns to top.
+	const up = viewer.handleMouse?.({ ...baseEvent, wheelDelta: -3 });
+	assert.deepEqual(up, { handled: true, render: true });
+	assert.equal(renderRequests(), 2);
+	assert.equal(footerRange(viewer.render(80)).start, 1);
+
+	// Jump to bottom and verify overscroll containment.
+	viewer.handleInput("G");
+	const rendersAtBottom = renderRequests();
+	const atBottom = viewer.handleMouse?.({ ...baseEvent, wheelDelta: 5 });
+	assert.deepEqual(atBottom, { handled: true, render: false });
+	assert.equal(renderRequests(), rendersAtBottom);
+
+	// Non-finite or zero delta stays handled without render.
+	assert.deepEqual(viewer.handleMouse?.({ ...baseEvent, wheelDelta: 0 }), { handled: true, render: false });
+	assert.deepEqual(viewer.handleMouse?.({ ...baseEvent, wheelDelta: Number.NaN }), { handled: true, render: false });
+
+	// Non-wheel pointer events return undefined so native text selection keeps working.
+	assert.equal(viewer.handleMouse?.({ ...baseEvent, type: "press", button: "left" }), undefined);
+	assert.equal(viewer.handleMouse?.({ ...baseEvent, type: "click", button: "left" }), undefined);
 });

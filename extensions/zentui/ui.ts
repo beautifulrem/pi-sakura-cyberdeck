@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { CustomEditor, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import {
 	type AutocompleteProvider,
@@ -8,6 +9,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { getColorMode } from "../shared/color";
+import { normalizeWidth, sameLines } from "../shared/tui-context";
 import type { PolishedTuiConfig } from "./config";
 import { renderSakuraGradient, SAKURA_MACARON_GRADIENT } from "./gradient";
 import {
@@ -46,6 +48,7 @@ type EditorMeta = {
 };
 
 type EditorMouseEvent = Parameters<NonNullable<EditorComponent["handleMouse"]>>[0];
+type EditorMouseResult = ReturnType<NonNullable<EditorComponent["handleMouse"]>>;
 type EditorRender = {
 	lines: string[];
 	rows: ({ y: number; x: number } | undefined)[];
@@ -53,21 +56,79 @@ type EditorRender = {
 	baseHeight: number;
 };
 
-function plainEditorRender(lines: string[], width: number): EditorRender {
-	return { lines: clampRenderedLines(lines, width), rows: lines.map((_, y) => ({ y, x: 0 })), baseWidth: width, baseHeight: lines.length };
+type EditorChrome = {
+	prompt: string;
+	promptWidth: number;
+	rail: string;
+	railWidth: number;
+};
+
+function plainEditorRender(lines: readonly string[], width: number): EditorRender {
+	const safeWidth = normalizeWidth(width);
+	if (safeWidth <= 0) {
+		return { lines: [], rows: [], baseWidth: 0, baseHeight: 0 };
+	}
+	const unmarked = lines.some((line) => line.includes(BORDER_MARK))
+		? lines.map((line) => line.replaceAll(BORDER_MARK, ""))
+		: lines;
+	return {
+		lines: clampRenderedLines(unmarked, safeWidth),
+		rows: unmarked.map((_, y) => ({ y, x: 0 })),
+		baseWidth: safeWidth,
+		baseHeight: unmarked.length,
+	};
 }
 
 type EditorMouseCapture = { x: number; y: number; width: number; height: number };
 
-function mapEditorMouse(event: EditorMouseEvent, layout: EditorRender | undefined, capture?: EditorMouseCapture): EditorMouseEvent | undefined {
+function mapEditorMouse(
+	event: EditorMouseEvent,
+	layout: EditorRender | undefined,
+	capture?: EditorMouseCapture,
+): EditorMouseEvent | undefined {
 	if (capture && (event.type === "drag" || event.type === "release" || event.type === "move")) {
-		return { ...event, x: event.x - capture.x, y: event.y - capture.y, width: capture.width, height: capture.height };
+		return {
+			...event,
+			x: event.x - capture.x,
+			y: event.y - capture.y,
+			width: capture.width,
+			height: capture.height,
+		};
 	}
 	const row = layout?.rows[event.y];
 	if (!layout || !row) return undefined;
 	const x = event.x - row.x;
 	if (x < 0 || x >= layout.baseWidth) return undefined;
 	return { ...event, x, y: row.y, width: layout.baseWidth, height: layout.baseHeight };
+}
+
+function forwardEditorMouse(
+	event: EditorMouseEvent,
+	layout: EditorRender | undefined,
+	capture: EditorMouseCapture | undefined,
+	dispatch: (mapped: EditorMouseEvent) => EditorMouseResult,
+): { result: EditorMouseResult; capture: EditorMouseCapture | undefined } {
+	const mapped = mapEditorMouse(event, layout, capture);
+	if (!mapped) {
+		return { result: undefined, capture: event.type === "release" ? undefined : capture };
+	}
+	const result = dispatch(mapped);
+	// Pi captures the outer editor, not the inner base. Retain the press transform for
+	// drag/release outside body bounds rather than dropping the final release on chrome.
+	const nextCapture =
+		event.type === "release"
+			? undefined
+			: result?.capture
+				? {
+						x: event.x - mapped.x,
+						y: event.y - mapped.y,
+						width: mapped.width,
+						height: mapped.height,
+					}
+				: event.type === "press"
+					? undefined
+					: capture;
+	return { result, capture: nextCapture };
 }
 
 /**
@@ -84,35 +145,107 @@ const BORDER_MARK = "\u0000zentui-border\u0000";
  */
 const META_MARK = "\x1b[28m\x1b[28m";
 
-type BorderColorHost = { borderColor?: (text: string) => string };
+let borderMarkCalls = 0;
+/** Module-level stable marker function so wrapped caching editors keyed on `borderColor` hit cache. */
+function markBorder(text: string): string {
+	borderMarkCalls += 1;
+	return `${BORDER_MARK}${text}`;
+}
 
-/** Render `host` with marked borders; returns the lines and the border indexes found. */
+type BorderColorHost = { borderColor?: (text: string) => string; invalidate?: () => void };
+
+type MarkedBorderPrevious = {
+	rawLines: readonly string[];
+	lines: readonly string[];
+	borders: readonly number[];
+};
+
+function extractMarkedBorders(lines: readonly string[]): {
+	lines: readonly string[];
+	borders: number[];
+} {
+	const borders: number[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		if (lines[index]!.includes(BORDER_MARK)) borders.push(index);
+	}
+	if (borders.length > 0) {
+		return { lines: lines.map((line) => line.replaceAll(BORDER_MARK, "")), borders };
+	}
+	return { lines, borders };
+}
+
+/** Render `host` with marked borders; returns the raw/stripped lines and the border indexes found. */
 function renderWithMarkedBorders(
 	host: BorderColorHost,
-	render: () => string[],
-): { lines: string[]; borders: number[] } {
+	render: () => readonly string[],
+	previous?: MarkedBorderPrevious,
+	allowInvalidateRetry = false,
+	retriedUnmarkedRaw?: readonly string[],
+): {
+	rawLines: readonly string[];
+	lines: readonly string[];
+	borders: readonly number[];
+	retriedUnmarkedRaw: readonly string[] | undefined;
+} {
 	const original = host.borderColor;
-	if (typeof original !== "function") return { lines: render(), borders: [] };
-	let lines: string[];
-	host.borderColor = (text: string) => `${BORDER_MARK}${text}`;
+	if (typeof original !== "function") {
+		const rawLines = render();
+		return { rawLines, lines: rawLines, borders: [], retriedUnmarkedRaw };
+	}
+	let rawLines: readonly string[];
+	const callsBefore = borderMarkCalls;
+	let nextRetriedRaw = retriedUnmarkedRaw;
+	host.borderColor = markBorder;
 	try {
-		lines = render();
+		rawLines = render();
+		if (previous && rawLines === previous.rawLines) {
+			return {
+				rawLines,
+				lines: previous.lines,
+				borders: previous.borders,
+				retriedUnmarkedRaw,
+			};
+		}
+		const firstPass = extractMarkedBorders(rawLines);
+		if (
+			firstPass.borders.length === 0 &&
+			borderMarkCalls === callsBefore &&
+			allowInvalidateRetry &&
+			rawLines !== retriedUnmarkedRaw &&
+			rawLines.length >= 2 &&
+			!rawLines.some(isZentuiMetaLine) &&
+			isHorizontalBorder(rawLines[0] ?? "") &&
+			typeof host.invalidate === "function"
+		) {
+			// A wrapped caching editor may have cached unmarked borders before wrapping;
+			// invalidate once while `markBorder` is installed so its real borders are discovered.
+			host.invalidate();
+			rawLines = render();
+			const retryPass = extractMarkedBorders(rawLines);
+			nextRetriedRaw = retryPass.borders.length === 0 ? rawLines : undefined;
+			return {
+				rawLines,
+				lines: retryPass.lines,
+				borders: retryPass.borders,
+				retriedUnmarkedRaw: nextRetriedRaw,
+			};
+		}
+		return {
+			rawLines,
+			lines: firstPass.lines,
+			borders: firstPass.borders,
+			retriedUnmarkedRaw: firstPass.borders.length > 0 ? undefined : nextRetriedRaw,
+		};
 	} finally {
 		host.borderColor = original;
 	}
-	const borders: number[] = [];
-	lines.forEach((line, index) => {
-		if (line.includes(BORDER_MARK)) borders.push(index);
-	});
-	if (borders.length > 0) lines = lines.map((line) => line.replaceAll(BORDER_MARK, ""));
-	return { lines, borders };
 }
 
 type PolishedFrameOptions = {
 	width: number;
-	baseRendered: string[];
+	baseRendered: readonly string[];
 	/** Indexes of the base editor's own border lines (see `renderWithMarkedBorders`). */
-	borderIndexes: number[];
+	borderIndexes: readonly number[];
 	isShowingAutocomplete: boolean;
 	uiTheme: Theme;
 	config: PolishedTuiConfig;
@@ -121,17 +254,24 @@ type PolishedFrameOptions = {
 	rightStatus?: string;
 	/** Pi is in bash mode (see `isBashModeText`). */
 	bashMode?: boolean;
+	/** Precomputed editor chrome widths from the caller (avoids duplicate work per render). */
+	chrome?: EditorChrome;
 };
 
-function clampRenderedLines(lines: string[], width: number): string[] {
-	const maxWidth = Math.max(0, width);
+function clampRenderedLines(lines: readonly string[], width: number): string[] {
+	const maxWidth = normalizeWidth(width);
 	return lines.map((line) => truncateToWidth(line, maxWidth, ""));
 }
 
 function fillLine(content: string, width: number): string {
-	const truncated = truncateToWidth(content, Math.max(0, width), "");
-	const pad = " ".repeat(Math.max(0, width - visibleWidth(truncated)));
-	return `${truncated}${pad}`;
+	const safeWidth = normalizeWidth(width);
+	if (safeWidth <= 0) return "";
+	const widthNow = visibleWidth(content);
+	if (widthNow === safeWidth) return content;
+	if (widthNow < safeWidth) return `${content}${" ".repeat(safeWidth - widthNow)}`;
+	const truncated = truncateToWidth(content, safeWidth, "");
+	const pad = safeWidth - visibleWidth(truncated);
+	return pad > 0 ? `${truncated}${" ".repeat(pad)}` : truncated;
 }
 
 /**
@@ -191,11 +331,12 @@ function scrollIndicator(line: string | undefined): string | undefined {
 
 /** Full-width frame rule, centring the scroll indicator like Pi does; a plain rule if it cannot fit. */
 function frameRule(width: number, indicator: string | undefined): string {
+	const safeWidth = normalizeWidth(width);
 	const label = indicator ? ` ${indicator} ` : "";
 	const labelWidth = visibleWidth(label);
-	if (!label || labelWidth + 2 > width) return "─".repeat(width);
-	const left = Math.floor((width - labelWidth) / 2);
-	return `${"─".repeat(left)}${label}${"─".repeat(width - left - labelWidth)}`;
+	if (!label || labelWidth + 2 > safeWidth) return "─".repeat(safeWidth);
+	const left = Math.floor((safeWidth - labelWidth) / 2);
+	return `${"─".repeat(left)}${label}${"─".repeat(safeWidth - left - labelWidth)}`;
 }
 
 function editorThinkingStyle(config: PolishedTuiConfig, level: string): string | undefined {
@@ -221,43 +362,52 @@ function editorThinkingStyle(config: PolishedTuiConfig, level: string): string |
 	}
 }
 
-function copyFriendlyPrompt(config: PolishedTuiConfig, uiTheme: Theme, reset: string): string {
-	const promptIcon = config.icons.editorPrompt;
-	return promptIcon
-		? `${renderStyleForSourceOrFallback(
-				uiTheme,
-				config.colorSources.editor,
-				config.colors.editorPrompt ?? config.colors.editorAccent,
-				EDITOR_ACCENT_FALLBACK,
-				promptIcon,
-			)}${reset} `
-		: "";
+function appendReset(styled: string, reset: string): string {
+	if (!reset || !styled || styled.endsWith("\x1b[0m")) return styled;
+	return `${styled}${reset}`;
 }
 
-function getEditorChromeWidths(config: PolishedTuiConfig, uiTheme: Theme, reset: string, bashMode = false) {
-	const prompt = copyFriendlyPrompt(config, uiTheme, reset);
+function copyFriendlyPrompt(config: PolishedTuiConfig, uiTheme: Theme, reset: string): string {
+	const promptIcon = config.icons.editorPrompt;
+	if (!promptIcon) return "";
+	const styled = renderStyleForSourceOrFallback(
+		uiTheme,
+		config.colorSources.editor,
+		config.colors.editorPrompt ?? config.colors.editorAccent,
+		EDITOR_ACCENT_FALLBACK,
+		promptIcon,
+	);
+	return `${appendReset(styled, reset)} `;
+}
+
+function getEditorChromeWidths(
+	config: PolishedTuiConfig,
+	uiTheme: Theme,
+	reset: string,
+	bashMode = false,
+): EditorChrome {
+	if (config.features.copyFriendly) {
+		const prompt = copyFriendlyPrompt(config, uiTheme, reset);
+		const promptWidth = visibleWidth(prompt);
+		return { prompt, promptWidth, rail: "", railWidth: promptWidth };
+	}
 	// Same glyph in bash mode, so the rail width (and mouse mapping) never changes.
-	const rail = config.features.copyFriendly
-		? ""
-		: `${(bashMode ? paintBashMode(uiTheme, config.icons.rail) : undefined) ??
-				renderStyleForSourceOrFallback(
-					uiTheme,
-					config.colorSources.editor,
-					config.colors.editorAccent,
-					EDITOR_ACCENT_FALLBACK,
-					config.icons.rail,
-				)}${reset} `;
-	return {
-		prompt,
-		promptWidth: visibleWidth(prompt),
-		rail,
-		railWidth: config.features.copyFriendly ? visibleWidth(prompt) : visibleWidth(rail),
-	};
+	const styledRail =
+		(bashMode ? paintBashMode(uiTheme, config.icons.rail) : undefined) ??
+		renderStyleForSourceOrFallback(
+			uiTheme,
+			config.colorSources.editor,
+			config.colors.editorAccent,
+			EDITOR_ACCENT_FALLBACK,
+			config.icons.rail,
+		);
+	const rail = `${appendReset(styledRail, reset)} `;
+	return { prompt: "", promptWidth: 0, rail, railWidth: visibleWidth(rail) };
 }
 
 function composeMetadataLine(left: string, right: string | undefined, width: number): string {
 	if (!right) return left;
-	const maxWidth = Math.max(0, width);
+	const maxWidth = normalizeWidth(width);
 	const rightWidth = visibleWidth(right);
 	if (rightWidth >= maxWidth) return truncateToWidth(right, maxWidth, "");
 
@@ -268,10 +418,7 @@ function composeMetadataLine(left: string, right: string | undefined, width: num
 }
 
 function plainRenderedText(line: string): string {
-	return line
-		.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-		.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
-		.replace(/\[[/?][^\]]+\]/g, "");
+	return line.includes("\x1b") ? stripVTControlCharacters(line) : line;
 }
 
 function isHorizontalBorder(line: string): boolean {
@@ -288,7 +435,10 @@ function isZentuiMetaLine(line: string): boolean {
  * wrapping our editor). Drop only lines Zentui tagged, plus the blank spacer
  * lines directly around them.
  */
-function removeZentuiMetaLines(lines: string[]): { lines: string[]; indexes: number[] } {
+function removeZentuiMetaLines(lines: readonly string[]): {
+	lines: readonly string[];
+	indexes: number[];
+} {
 	if (!lines.some(isZentuiMetaLine)) return { lines, indexes: lines.map((_, i) => i) };
 	const result: string[] = [];
 	const indexes: number[] = [];
@@ -303,32 +453,61 @@ function removeZentuiMetaLines(lines: string[]): { lines: string[]; indexes: num
 		indexes.push(index);
 	}
 	// The stale frame also leaves its leading spacer line behind.
-	if (result.length > 0 && !plainRenderedText(result[0] ?? "").trim()) { result.shift(); indexes.shift(); }
+	if (result.length > 0 && !plainRenderedText(result[0] ?? "").trim()) {
+		result.shift();
+		indexes.shift();
+	}
 	return { lines: result, indexes };
 }
 
 /** Split base editor output into body and trailing autocomplete lines. */
 function splitEditorRender(
-	lines: string[],
-	borderIndexes: number[],
+	lines: readonly string[],
+	borderIndexes: readonly number[],
 	isShowingAutocomplete: boolean,
-): { body: string[]; autocomplete: string[]; bodyStart: number; autocompleteStart: number } {
+): {
+	body: readonly string[];
+	autocomplete: readonly string[];
+	bodyStart: number;
+	autocompleteStart: number;
+} {
 	if (borderIndexes.length >= 2) {
 		const top = borderIndexes[0] ?? 0;
 		const bottom = borderIndexes[borderIndexes.length - 1] ?? lines.length - 1;
-		return { body: lines.slice(top + 1, bottom), autocomplete: lines.slice(bottom + 1), bodyStart: top + 1, autocompleteStart: bottom + 1 };
+		return {
+			body: lines.slice(top + 1, bottom),
+			autocomplete: lines.slice(bottom + 1),
+			bodyStart: top + 1,
+			autocompleteStart: bottom + 1,
+		};
 	}
 	// Unmarked horizontal rules may be user content. Only tagged Zentui chrome is safe to infer.
-	if (!lines.some(isZentuiMetaLine)) return { body: lines, autocomplete: [], bodyStart: 0, autocompleteStart: lines.length };
+	if (!lines.some(isZentuiMetaLine)) {
+		return { body: lines, autocomplete: [], bodyStart: 0, autocompleteStart: lines.length };
+	}
 	if (isShowingAutocomplete && isHorizontalBorder(lines[0] ?? "")) {
 		for (let index = lines.length - 1; index >= 1; index--) {
 			if (isHorizontalBorder(lines[index] ?? "")) {
-				return { body: lines.slice(1, index), autocomplete: lines.slice(index + 1), bodyStart: 1, autocompleteStart: index + 1 };
+				return {
+					body: lines.slice(1, index),
+					autocomplete: lines.slice(index + 1),
+					bodyStart: 1,
+					autocompleteStart: index + 1,
+				};
 			}
 		}
 	}
-	if (lines.length >= 2 && isHorizontalBorder(lines[0] ?? "") && isHorizontalBorder(lines.at(-1) ?? "")) {
-		return { body: lines.slice(1, -1), autocomplete: [], bodyStart: 1, autocompleteStart: lines.length };
+	if (
+		lines.length >= 2 &&
+		isHorizontalBorder(lines[0] ?? "") &&
+		isHorizontalBorder(lines.at(-1) ?? "")
+	) {
+		return {
+			body: lines.slice(1, -1),
+			autocomplete: [],
+			bodyStart: 1,
+			autocompleteStart: lines.length,
+		};
 	}
 	// Borderless custom editors are valid. Never discard rows merely because of their position.
 	return { body: lines, autocomplete: [], bodyStart: 0, autocompleteStart: lines.length };
@@ -371,19 +550,25 @@ function renderPolishedFrame({
 	thinkingLevel,
 	rightStatus,
 	bashMode = false,
+	chrome,
 }: PolishedFrameOptions): EditorRender {
-	if (width <= 2) return plainEditorRender(baseRendered, width);
+	const safeWidth = normalizeWidth(width);
+	if (safeWidth <= 2) return plainEditorRender(baseRendered, safeWidth);
 
-	const reset = "\x1b[0m";
 	const colorSource = config.colorSources.editor;
-	const { prompt, promptWidth, rail, railWidth } = getEditorChromeWidths(config, uiTheme, reset, bashMode);
-	const innerWidth = Math.max(0, width - railWidth);
-	const copyFriendlyContinuation = " ".repeat(promptWidth);
+	const resolvedChrome =
+		chrome ??
+		getEditorChromeWidths(config, uiTheme, getColorMode() === "none" ? "" : "\x1b[0m", bashMode);
+	const { prompt, promptWidth, rail, railWidth } = resolvedChrome;
+	const innerWidth = Math.max(0, safeWidth - railWidth);
 
 	const split = splitEditorRender(baseRendered, borderIndexes, isShowingAutocomplete);
 	const cleaned = removeZentuiMetaLines(split.body);
 	const editorLines = cleaned.lines;
 	const autocompleteLines = split.autocomplete;
+	const fittedAutocomplete =
+		autocompleteLines.length > 0 ? clampRenderedLines(autocompleteLines, safeWidth) : [];
+
 	const model = renderStyleForSourceOrFallback(
 		uiTheme,
 		colorSource,
@@ -414,109 +599,396 @@ function renderPolishedFrame({
 		);
 	}
 	const meta = `${META_MARK}${metaParts.filter(Boolean).join(safeThemeFg(uiTheme, "border", "  "))}`;
-	const copyFriendlyMeta = composeMetadataLine(meta, rightStatus, Math.max(0, width - 1));
-	const railedMeta = composeMetadataLine(meta, rightStatus, innerWidth);
 
 	// The frame replaces Pi's own borders, so carry over their hidden-line counts.
 	const marked = borderIndexes.length >= 2;
 	const topIndicator = marked ? scrollIndicator(baseRendered[borderIndexes[0]!]) : undefined;
 	const bottomIndicator = marked ? scrollIndicator(baseRendered[borderIndexes.at(-1)!]) : undefined;
-	const top = renderEditorFrameBorder(frameRule(width, topIndicator), config, uiTheme, colorSource, bashMode);
-	const bottom = renderEditorFrameBorder(frameRule(width, bottomIndicator), config, uiTheme, colorSource, bashMode);
-	const lines = ["", ...editorLines, "", railedMeta];
-	const renderedLines = config.features.copyFriendly
-		? [
-				top,
-				"",
-				...editorLines.map(
-					(line, index) =>
-						`${index === 0 ? prompt : copyFriendlyContinuation}${fillLine(line, innerWidth)}`,
-				),
-				"",
-				` ${truncateToWidth(copyFriendlyMeta, Math.max(0, width - 1), "")}`,
-				bottom,
-				...autocompleteLines,
-			]
-		: [
-				top,
-				...lines.map((line) => `${rail}${fillLine(line, innerWidth)}`),
-				bottom,
-				...autocompleteLines,
-			];
+	const top = renderEditorFrameBorder(
+		frameRule(safeWidth, topIndicator),
+		config,
+		uiTheme,
+		colorSource,
+		bashMode,
+	);
+	const bottom = renderEditorFrameBorder(
+		frameRule(safeWidth, bottomIndicator),
+		config,
+		uiTheme,
+		colorSource,
+		bashMode,
+	);
+
+	let renderedLines: string[];
+	if (config.features.copyFriendly) {
+		const fittedPrompt = promptWidth > safeWidth ? truncateToWidth(prompt, safeWidth, "") : prompt;
+		const fittedContinuation = " ".repeat(Math.min(promptWidth, safeWidth));
+		const copyFriendlyMeta = composeMetadataLine(meta, rightStatus, Math.max(0, safeWidth - 1));
+		renderedLines = [
+			top,
+			"",
+			...editorLines.map(
+				(line, index) =>
+					`${index === 0 ? fittedPrompt : fittedContinuation}${fillLine(line, innerWidth)}`,
+			),
+			"",
+			` ${truncateToWidth(copyFriendlyMeta, Math.max(0, safeWidth - 1), "")}`,
+			bottom,
+			...fittedAutocomplete,
+		];
+	} else {
+		const fittedRail = railWidth > safeWidth ? truncateToWidth(rail, safeWidth, "") : rail;
+		const blankRailedRow = `${fittedRail}${" ".repeat(innerWidth)}`;
+		const railedMeta = composeMetadataLine(meta, rightStatus, innerWidth);
+		renderedLines = [
+			top,
+			blankRailedRow,
+			...editorLines.map((line) => `${fittedRail}${fillLine(line, innerWidth)}`),
+			blankRailedRow,
+			`${fittedRail}${fillLine(railedMeta, innerWidth)}`,
+			bottom,
+			...fittedAutocomplete,
+		];
+	}
 
 	return {
-		lines: clampRenderedLines(renderedLines, width),
-		rows: [undefined, undefined, ...cleaned.indexes.map((i) => ({ y: split.bodyStart + i, x: railWidth })),
-			undefined, undefined, undefined, ...autocompleteLines.map((_, i) => ({ y: split.autocompleteStart + i, x: 0 }))],
+		lines: renderedLines,
+		rows: [
+			undefined,
+			undefined,
+			...cleaned.indexes.map((i) => ({ y: split.bodyStart + i, x: railWidth })),
+			undefined,
+			undefined,
+			undefined,
+			...autocompleteLines.map((_, i) => ({ y: split.autocompleteStart + i, x: 0 })),
+		],
 		baseWidth: innerWidth,
 		baseHeight: baseRendered.length,
 	};
 }
 
+type EditorFrameCache =
+	| { kind: "empty"; layout: EditorRender }
+	| { kind: "plain"; width: number; baseLines: readonly string[]; layout: EditorRender }
+	| {
+			kind: "framed";
+			width: number;
+			colorMode: string;
+			themeKey: unknown;
+			rawBaseLines: readonly string[];
+			baseLines: readonly string[];
+			borderIndexes: readonly number[];
+			isShowingAutocomplete: boolean;
+			bashMode: boolean;
+			modelLabel: string;
+			providerLabel: string;
+			thinkingLevel: string | undefined;
+			rightStatus: string | undefined;
+			copyFriendly: boolean;
+			colorSource: PolishedTuiConfig["colorSources"]["editor"];
+			editorBorder: string | undefined;
+			editorModel: string | undefined;
+			editorProvider: string | undefined;
+			editorThinking: string | undefined;
+			prompt: string;
+			rail: string;
+			layout: EditorRender;
+	  };
+
+function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+const FALLBACK_EDITOR_THEME_TOKENS = [
+	"border",
+	"borderMuted",
+	"accent",
+	"bashMode",
+	"text",
+	"muted",
+	"dim",
+	"success",
+	"warning",
+	"error",
+	"syntaxKeyword",
+] as const;
+
+function safeThemeModifier(uiTheme: Theme, method: "bold" | "italic" | "underline"): string {
+	try {
+		const fn = uiTheme[method];
+		return typeof fn === "function" ? fn.call(uiTheme, "x") : "";
+	} catch {
+		return "";
+	}
+}
+
+function safeProbeEditorStyle(
+	uiTheme: Theme,
+	colorSource: PolishedTuiConfig["colorSources"]["editor"],
+	style: string | undefined,
+	fallback: string | typeof EDITOR_ACCENT_FALLBACK,
+): string {
+	if (style === SAKURA_MACARON_GRADIENT) return "";
+	try {
+		return renderStyleForSourceOrFallback(uiTheme, colorSource, style, fallback, "x");
+	} catch {
+		return "";
+	}
+}
+
+function editorThemeKey(
+	uiTheme: Theme,
+	colorMode: string,
+	config: PolishedTuiConfig,
+	editorThinking: string | undefined,
+): unknown {
+	if (colorMode === "none") return "none";
+	try {
+		const fgAnsi = (uiTheme as unknown as { fgAnsi?: unknown }).fgAnsi;
+		if (fgAnsi instanceof Map) return fgAnsi;
+	} catch {
+		// Uninitialized proxy or synthetic mock theme: fall back below.
+	}
+	const colorSource = config.colorSources.editor;
+	const parts: string[] = [];
+	for (const token of FALLBACK_EDITOR_THEME_TOKENS) {
+		parts.push(safeThemeFg(uiTheme, token, "x"));
+	}
+	parts.push(
+		safeThemeModifier(uiTheme, "bold"),
+		safeThemeModifier(uiTheme, "italic"),
+		safeThemeModifier(uiTheme, "underline"),
+		safeProbeEditorStyle(uiTheme, colorSource, config.colors.editorBorder, EDITOR_BORDER_FALLBACK),
+		safeProbeEditorStyle(uiTheme, colorSource, config.colors.editorAccent, EDITOR_ACCENT_FALLBACK),
+		safeProbeEditorStyle(
+			uiTheme,
+			colorSource,
+			config.colors.editorPrompt ?? config.colors.editorAccent,
+			EDITOR_ACCENT_FALLBACK,
+		),
+		safeProbeEditorStyle(uiTheme, colorSource, config.colors.editorModel, EDITOR_ACCENT_FALLBACK),
+		safeProbeEditorStyle(uiTheme, colorSource, config.colors.editorProvider, "text"),
+		safeProbeEditorStyle(uiTheme, colorSource, editorThinking, "muted"),
+	);
+	return parts.join("\0");
+}
+
+type FramedCacheLookup = {
+	width: number;
+	colorMode: string;
+	themeKey: unknown;
+	baseLines: readonly string[];
+	borderIndexes: readonly number[];
+	isShowingAutocomplete: boolean;
+	bashMode: boolean;
+	modelLabel: string;
+	providerLabel: string;
+	thinkingLevel: string | undefined;
+	rightStatus: string | undefined;
+	copyFriendly: boolean;
+	colorSource: PolishedTuiConfig["colorSources"]["editor"];
+	editorBorder: string | undefined;
+	editorModel: string | undefined;
+	editorProvider: string | undefined;
+	editorThinking: string | undefined;
+	prompt: string;
+	rail: string;
+};
+
+function matchesFramedCache(
+	cached: EditorFrameCache | undefined,
+	next: FramedCacheLookup,
+): cached is Extract<EditorFrameCache, { kind: "framed" }> {
+	return (
+		cached?.kind === "framed" &&
+		cached.width === next.width &&
+		cached.colorMode === next.colorMode &&
+		cached.themeKey === next.themeKey &&
+		cached.isShowingAutocomplete === next.isShowingAutocomplete &&
+		cached.bashMode === next.bashMode &&
+		cached.modelLabel === next.modelLabel &&
+		cached.providerLabel === next.providerLabel &&
+		cached.thinkingLevel === next.thinkingLevel &&
+		cached.rightStatus === next.rightStatus &&
+		cached.copyFriendly === next.copyFriendly &&
+		cached.colorSource === next.colorSource &&
+		cached.editorBorder === next.editorBorder &&
+		cached.editorModel === next.editorModel &&
+		cached.editorProvider === next.editorProvider &&
+		cached.editorThinking === next.editorThinking &&
+		cached.prompt === next.prompt &&
+		cached.rail === next.rail &&
+		sameNumbers(cached.borderIndexes, next.borderIndexes) &&
+		sameLines(cached.baseLines, next.baseLines)
+	);
+}
+
+type ThemeSource = Theme | (() => Theme);
+
+function resolveTheme(source: ThemeSource): Theme {
+	return typeof source === "function" ? source() : source;
+}
+
 export class PolishedEditor extends CustomEditor {
 	private layout: EditorRender | undefined;
+	private mouseCapture: EditorMouseCapture | undefined;
+	private frameCache: EditorFrameCache | undefined;
 	private readonly getModelMeta: () => EditorMeta;
 	private readonly getThinkingLevel: () => string | undefined;
 	private readonly getConfig: () => PolishedTuiConfig;
-	private readonly uiTheme: Theme;
+	private readonly uiTheme: ThemeSource;
 
 	constructor(
 		tui: TUI,
 		theme: EditorTheme,
 		keybindings: KeybindingsManager,
-		uiTheme: Theme,
+		uiTheme: ThemeSource,
 		getConfig: () => PolishedTuiConfig,
 		getModelMeta: () => EditorMeta,
 		getThinkingLevel: () => string | undefined,
 	) {
 		super(tui, theme, keybindings, { paddingX: 0 });
-		this.borderColor = (text: string) => safeThemeFg(uiTheme, "border", text);
 		this.uiTheme = uiTheme;
+		this.borderColor = (text: string) => safeThemeFg(resolveTheme(this.uiTheme), "border", text);
 		this.getConfig = getConfig;
 		this.getModelMeta = getModelMeta;
 		this.getThinkingLevel = getThinkingLevel;
 	}
 
+	override invalidate(): void {
+		this.frameCache = undefined;
+		super.invalidate();
+	}
+
 	render(width: number): string[] {
-		if (width <= 2) {
-			return (this.layout = plainEditorRender(super.render(width), width)).lines;
+		const safeWidth = normalizeWidth(width);
+		if (safeWidth <= 0) {
+			if (this.frameCache?.kind === "empty") {
+				this.layout = this.frameCache.layout;
+				return this.frameCache.layout.lines;
+			}
+			const layout: EditorRender = { lines: [], rows: [], baseWidth: 0, baseHeight: 0 };
+			this.frameCache = { kind: "empty", layout };
+			return (this.layout = layout).lines;
+		}
+		if (safeWidth <= 2) {
+			const baseLines = super.render(safeWidth);
+			if (
+				this.frameCache?.kind === "plain" &&
+				this.frameCache.width === safeWidth &&
+				sameLines(this.frameCache.baseLines, baseLines)
+			) {
+				this.layout = this.frameCache.layout;
+				return this.frameCache.layout.lines;
+			}
+			const layout = plainEditorRender(baseLines, safeWidth);
+			this.frameCache = { kind: "plain", width: safeWidth, baseLines, layout };
+			return (this.layout = layout).lines;
 		}
 
 		const config = this.getConfig();
-		const { railWidth } = getEditorChromeWidths(config, this.uiTheme, "\x1b[0m");
-		const innerWidth = Math.max(0, width - railWidth);
-		const { lines, borders } = renderWithMarkedBorders(this, () => super.render(innerWidth));
-		return (this.layout = renderPolishedFrame({
-			width,
+		const uiTheme = resolveTheme(this.uiTheme);
+		const colorMode = getColorMode();
+		const reset = colorMode === "none" ? "" : "\x1b[0m";
+		const bashMode = isBashModeText(this.getText());
+		const chrome = getEditorChromeWidths(config, uiTheme, reset, bashMode);
+		const innerWidth = Math.max(0, safeWidth - chrome.railWidth);
+		const previousBorders =
+			this.frameCache?.kind === "framed"
+				? {
+						rawLines: this.frameCache.rawBaseLines,
+						lines: this.frameCache.baseLines,
+						borders: this.frameCache.borderIndexes,
+					}
+				: undefined;
+		const { rawLines, lines, borders } = renderWithMarkedBorders(
+			this,
+			() => super.render(innerWidth),
+			previousBorders,
+		);
+
+		const isShowingAutocomplete = this.isShowingAutocomplete();
+		const modelMeta = this.getModelMeta();
+		const thinkingLevel = this.getThinkingLevel();
+		const editorThinking =
+			thinkingLevel && thinkingLevel !== "off"
+				? editorThinkingStyle(config, thinkingLevel)
+				: undefined;
+		const themeKey = editorThemeKey(uiTheme, colorMode, config, editorThinking);
+		const lookup: FramedCacheLookup = {
+			width: safeWidth,
+			colorMode,
+			themeKey,
+			baseLines: lines,
+			borderIndexes: borders,
+			isShowingAutocomplete,
+			bashMode,
+			modelLabel: modelMeta.modelLabel,
+			providerLabel: modelMeta.providerLabel,
+			thinkingLevel,
+			rightStatus: undefined,
+			copyFriendly: config.features.copyFriendly,
+			colorSource: config.colorSources.editor,
+			editorBorder: config.colors.editorBorder,
+			editorModel: config.colors.editorModel,
+			editorProvider: config.colors.editorProvider,
+			editorThinking,
+			prompt: chrome.prompt,
+			rail: chrome.rail,
+		};
+		if (matchesFramedCache(this.frameCache, lookup)) {
+			this.layout = this.frameCache.layout;
+			return this.frameCache.layout.lines;
+		}
+
+		const layout = renderPolishedFrame({
+			width: safeWidth,
 			baseRendered: lines,
 			borderIndexes: borders,
-			isShowingAutocomplete: this.isShowingAutocomplete(),
-			uiTheme: this.uiTheme,
+			isShowingAutocomplete,
+			uiTheme,
 			config,
-			modelMeta: this.getModelMeta(),
-			thinkingLevel: this.getThinkingLevel(),
-			bashMode: isBashModeText(this.getText()),
-		})).lines;
+			modelMeta,
+			thinkingLevel,
+			bashMode,
+			chrome,
+		});
+		this.frameCache = { kind: "framed", ...lookup, rawBaseLines: rawLines, layout };
+		return (this.layout = layout).lines;
 	}
 
 	handleMouse(event: EditorMouseEvent) {
-		const mapped = mapEditorMouse(event, this.layout);
-		return mapped ? super.handleMouse?.(mapped) : undefined;
+		try {
+			const forwarded = forwardEditorMouse(event, this.layout, this.mouseCapture, (mapped) =>
+				super.handleMouse?.(mapped),
+			);
+			this.mouseCapture = forwarded.capture;
+			return forwarded.result;
+		} finally {
+			if (event.type === "release") this.mouseCapture = undefined;
+		}
 	}
 }
 
 export class WrappedPolishedEditor implements EditorComponent {
 	private layout: EditorRender | undefined;
 	private mouseCapture: EditorMouseCapture | undefined;
+	private frameCache: EditorFrameCache | undefined;
+	private retriedUnmarkedRaw: readonly string[] | undefined;
 	private readonly base: WrappedEditor;
-	private readonly uiTheme: Theme;
+	private readonly uiTheme: ThemeSource;
 	private readonly getConfig: () => PolishedTuiConfig;
 	private readonly getModelMeta: () => EditorMeta;
 	private readonly getThinkingLevel: () => string | undefined;
 
 	constructor(
 		base: WrappedEditor,
-		uiTheme: Theme,
+		uiTheme: ThemeSource,
 		getConfig: () => PolishedTuiConfig,
 		getModelMeta: () => EditorMeta,
 		getThinkingLevel: () => string | undefined,
@@ -610,41 +1082,120 @@ export class WrappedPolishedEditor implements EditorComponent {
 	}
 
 	render(width: number): string[] {
-		if (width <= 2) return (this.layout = plainEditorRender(this.base.render(width), width)).lines;
+		const safeWidth = normalizeWidth(width);
+		if (safeWidth <= 0) {
+			if (this.frameCache?.kind === "empty") {
+				this.layout = this.frameCache.layout;
+				return this.frameCache.layout.lines;
+			}
+			const layout: EditorRender = { lines: [], rows: [], baseWidth: 0, baseHeight: 0 };
+			this.frameCache = { kind: "empty", layout };
+			return (this.layout = layout).lines;
+		}
+		if (safeWidth <= 2) {
+			const baseLines = this.base.render(safeWidth);
+			if (
+				this.frameCache?.kind === "plain" &&
+				this.frameCache.width === safeWidth &&
+				sameLines(this.frameCache.baseLines, baseLines)
+			) {
+				this.layout = this.frameCache.layout;
+				return this.frameCache.layout.lines;
+			}
+			const layout = plainEditorRender(baseLines, safeWidth);
+			this.frameCache = { kind: "plain", width: safeWidth, baseLines, layout };
+			return (this.layout = layout).lines;
+		}
 
 		const config = this.getConfig();
-		const { railWidth } = getEditorChromeWidths(config, this.uiTheme, "\x1b[0m");
-		const innerWidth = Math.max(0, width - railWidth);
-		const { lines, borders } = renderWithMarkedBorders(this.base, () =>
-			this.base.render(innerWidth),
+		const uiTheme = resolveTheme(this.uiTheme);
+		const colorMode = getColorMode();
+		const reset = colorMode === "none" ? "" : "\x1b[0m";
+		const bashMode = isBashModeText(this.base.getText());
+		const chrome = getEditorChromeWidths(config, uiTheme, reset, bashMode);
+		const innerWidth = Math.max(0, safeWidth - chrome.railWidth);
+		const previousBorders =
+			this.frameCache?.kind === "framed"
+				? {
+						rawLines: this.frameCache.rawBaseLines,
+						lines: this.frameCache.baseLines,
+						borders: this.frameCache.borderIndexes,
+					}
+				: undefined;
+		const marked = renderWithMarkedBorders(
+			this.base,
+			() => this.base.render(innerWidth),
+			previousBorders,
+			true,
+			this.retriedUnmarkedRaw,
 		);
+		this.retriedUnmarkedRaw = marked.retriedUnmarkedRaw;
+
 		let showingAutocomplete = false;
 		try {
 			showingAutocomplete = this.base.isShowingAutocomplete?.() === true;
 		} catch {}
-		return (this.layout = renderPolishedFrame({
-			width,
-			baseRendered: lines,
-			borderIndexes: borders,
+		const modelMeta = this.getModelMeta();
+		const thinkingLevel = this.getThinkingLevel();
+		const rightStatus = readVimStatus(this.base, uiTheme);
+		const editorThinking =
+			thinkingLevel && thinkingLevel !== "off"
+				? editorThinkingStyle(config, thinkingLevel)
+				: undefined;
+		const themeKey = editorThemeKey(uiTheme, colorMode, config, editorThinking);
+		const lookup: FramedCacheLookup = {
+			width: safeWidth,
+			colorMode,
+			themeKey,
+			baseLines: marked.lines,
+			borderIndexes: marked.borders,
 			isShowingAutocomplete: showingAutocomplete,
-			uiTheme: this.uiTheme,
+			bashMode,
+			modelLabel: modelMeta.modelLabel,
+			providerLabel: modelMeta.providerLabel,
+			thinkingLevel,
+			rightStatus,
+			copyFriendly: config.features.copyFriendly,
+			colorSource: config.colorSources.editor,
+			editorBorder: config.colors.editorBorder,
+			editorModel: config.colors.editorModel,
+			editorProvider: config.colors.editorProvider,
+			editorThinking,
+			prompt: chrome.prompt,
+			rail: chrome.rail,
+		};
+		if (matchesFramedCache(this.frameCache, lookup)) {
+			this.layout = this.frameCache.layout;
+			return this.frameCache.layout.lines;
+		}
+
+		const layout = renderPolishedFrame({
+			width: safeWidth,
+			baseRendered: marked.lines,
+			borderIndexes: marked.borders,
+			isShowingAutocomplete: showingAutocomplete,
+			uiTheme,
 			config,
-			modelMeta: this.getModelMeta(),
-			thinkingLevel: this.getThinkingLevel(),
-			rightStatus: readVimStatus(this.base, this.uiTheme),
-			bashMode: isBashModeText(this.base.getText()),
-		})).lines;
+			modelMeta,
+			thinkingLevel,
+			rightStatus,
+			bashMode,
+			chrome,
+		});
+		this.frameCache = { kind: "framed", ...lookup, rawBaseLines: marked.rawLines, layout };
+		return (this.layout = layout).lines;
 	}
 
 	handleMouse(event: EditorMouseEvent) {
-		const mapped = mapEditorMouse(event, this.layout, this.mouseCapture);
-		if (!mapped) return undefined;
-		const result = this.base.handleMouse?.(mapped);
-		// Pi captures this wrapper, not the inner editor. Retain the press transform for
-		// drag/release outside body bounds rather than dropping the final release on chrome.
-		if (event.type === "release") this.mouseCapture = undefined;
-		else if (result?.capture) this.mouseCapture = { x: event.x - mapped.x, y: event.y - mapped.y, width: mapped.width, height: mapped.height };
-		return result;
+		try {
+			const forwarded = forwardEditorMouse(event, this.layout, this.mouseCapture, (mapped) =>
+				this.base.handleMouse?.(mapped),
+			);
+			this.mouseCapture = forwarded.capture;
+			return forwarded.result;
+		} finally {
+			if (event.type === "release") this.mouseCapture = undefined;
+		}
 	}
 
 	isShowingAutocomplete(): boolean {
@@ -652,6 +1203,8 @@ export class WrappedPolishedEditor implements EditorComponent {
 	}
 
 	invalidate(): void {
+		this.frameCache = undefined;
+		this.retriedUnmarkedRaw = undefined;
 		this.base.invalidate?.();
 	}
 

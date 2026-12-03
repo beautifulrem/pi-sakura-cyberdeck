@@ -1,6 +1,8 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { fgAnsi, bgAnsi, getColorMode, hexToRgb, paintFg } from "../shared/color";
-import type { ColorSource, ColorSpec } from "./config";
+
+export type ColorSpec = string;
+export type ColorSource = "theme" | "terminal";
 
 type ThemeLike = {
 	fg(color: string, text: string): string;
@@ -192,15 +194,24 @@ export function isSupportedColorSpec(style: ColorSpec): boolean {
 	return trimmed.split(/\s+/).every(isSupportedStyleToken);
 }
 
-function applyThemeModifiers(theme: ThemeLike, styleTokens: string[], text: string): string {
-	let rendered = text;
-	for (const token of styleTokens) {
-		const normalized = token.toLowerCase();
-		if (normalized === "bold") rendered = theme.bold?.(rendered) ?? rendered;
-		if (normalized === "italic") rendered = theme.italic?.(rendered) ?? rendered;
-		if (normalized === "underline") rendered = theme.underline?.(rendered) ?? rendered;
-	}
-	return rendered;
+type ThemeModifier = "bold" | "italic" | "underline";
+
+type CompiledStyle =
+	| { kind: "passthrough" }
+	| { kind: "ansi"; open: string }
+	| { kind: "theme"; color: string; modifiers: readonly ThemeModifier[] }
+	| { kind: "mixed"; themeColor: string; terminalOpen: string };
+
+const EMPTY_MODIFIERS: readonly ThemeModifier[] = Object.freeze([]);
+const PASSTHROUGH_STYLE: CompiledStyle = Object.freeze({ kind: "passthrough" });
+
+const STYLE_CACHE_LIMIT = 128;
+const styleCache = new Map<string, CompiledStyle>();
+let styleCacheMode = getColorMode();
+
+/** Test helper: current number of cached compiled style specs. */
+export function styleCacheSize(): number {
+	return styleCache.size;
 }
 
 export function safeThemeFg(theme: ThemeLike, color: string, text: string): string {
@@ -212,13 +223,13 @@ export function safeThemeFg(theme: ThemeLike, color: string, text: string): stri
 	}
 }
 
-function mapThemeColor(styleTokens: string[]): string | undefined {
+function mapThemeColor(styleTokens: readonly string[]): string | undefined {
 	let fallback: string | undefined;
 	for (const token of styleTokens) {
 		const normalized = token.toLowerCase();
 		if (themeStyleModifiers.has(normalized)) continue;
 		if (normalized === "dim" || normalized === "dimmed") {
-			fallback = "muted";
+			fallback = "dim";
 			continue;
 		}
 
@@ -239,13 +250,10 @@ export function colorize(theme: ThemeLike, color: ColorSpec, text: string): stri
 	return safeThemeFg(theme, color, text);
 }
 
-/**
- * Render text with Starship-style terminal styling strings (e.g. "bold red", "fg:202",
- * "bg:blue", "underline bg:#bf5700").
- */
-function renderTerminalStyle(style: string, text: string): string {
+/** Compile terminal-only tokens (modifiers, named/256/hex colors, fg:/bg:) into an SGR opener. */
+function compileTerminalOpen(tokens: readonly string[]): string {
 	const codes: string[] = [];
-	for (const token of style.trim().split(/\s+/)) {
+	for (const token of tokens) {
 		if (!token) continue;
 
 		const normalized = token.toLowerCase();
@@ -261,8 +269,88 @@ function renderTerminalStyle(style: string, text: string): string {
 		const color = terminalColorToAnsi(colorName, isBackground);
 		if (color) codes.push(color);
 	}
+	return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
+}
 
-	return codes.length ? `\x1b[${codes.join(";")}m${text}\x1b[0m` : text;
+function compileTerminalTokens(tokens: readonly string[]): CompiledStyle {
+	let firstThemeToken: string | undefined;
+	const terminalTokens: string[] = [];
+	for (const token of tokens) {
+		if (isTerminalStyleToken(token)) {
+			terminalTokens.push(token);
+		} else if (firstThemeToken === undefined) {
+			firstThemeToken = token;
+		}
+	}
+	const terminalOpen = compileTerminalOpen(terminalTokens);
+	if (firstThemeToken === undefined) {
+		return terminalOpen ? { kind: "ansi", open: terminalOpen } : PASSTHROUGH_STYLE;
+	}
+	return { kind: "mixed", themeColor: firstThemeToken, terminalOpen };
+}
+
+function compileStyle(source: ColorSource, style: ColorSpec): CompiledStyle {
+	const trimmed = style.trim();
+	if (trimmed === "") return PASSTHROUGH_STYLE;
+	const tokens = trimmed.split(/\s+/);
+	if (source === "terminal" || tokens.some(isExplicitTerminalColorToken)) {
+		return compileTerminalTokens(tokens);
+	}
+	const modifiers: ThemeModifier[] = [];
+	for (const token of tokens) {
+		const normalized = token.toLowerCase();
+		if (normalized === "bold" || normalized === "italic" || normalized === "underline") {
+			modifiers.push(normalized);
+		}
+	}
+	const color = mapThemeColor(tokens) ?? "text";
+	return {
+		kind: "theme",
+		color,
+		modifiers: modifiers.length > 0 ? modifiers : EMPTY_MODIFIERS,
+	};
+}
+
+function getCompiledStyle(source: ColorSource, style: ColorSpec): CompiledStyle {
+	const mode = getColorMode();
+	if (mode !== styleCacheMode) {
+		styleCache.clear();
+		styleCacheMode = mode;
+	}
+	const key = `${source}\0${style}`;
+	const cached = styleCache.get(key);
+	if (cached !== undefined) {
+		styleCache.delete(key);
+		styleCache.set(key, cached);
+		return cached;
+	}
+	const compiled = compileStyle(source, style);
+	if (styleCache.size >= STYLE_CACHE_LIMIT) {
+		const oldest = styleCache.keys().next().value;
+		if (oldest !== undefined) styleCache.delete(oldest);
+	}
+	styleCache.set(key, compiled);
+	return compiled;
+}
+
+function applyCompiledStyle(theme: ThemeLike, compiled: CompiledStyle, text: string): string {
+	switch (compiled.kind) {
+		case "passthrough":
+			return text;
+		case "ansi":
+			return `${compiled.open}${text}\x1b[0m`;
+		case "mixed": {
+			const colored = safeThemeFg(theme, compiled.themeColor, text);
+			return compiled.terminalOpen ? `${compiled.terminalOpen}${colored}\x1b[0m` : colored;
+		}
+		case "theme": {
+			let rendered = text;
+			for (const modifier of compiled.modifiers) {
+				rendered = theme[modifier]?.(rendered) ?? rendered;
+			}
+			return safeThemeFg(theme, compiled.color, rendered);
+		}
+	}
 }
 
 /**
@@ -271,24 +359,7 @@ function renderTerminalStyle(style: string, text: string): string {
  * both the terminal modifiers and the theme color.
  */
 export function renderStyle(theme: ThemeLike, style: ColorSpec, text: string): string {
-	const tokens = style.trim().split(/\s+/).filter(Boolean);
-	if (tokens.length === 0) return text;
-	const themeTokens = tokens.filter((token) => !isTerminalStyleToken(token));
-	if (themeTokens.length === 0) return renderTerminalStyle(style, text);
-	const colored = colorize(theme, themeTokens[0] ?? "", text);
-	const terminalPart = tokens.filter(isTerminalStyleToken).join(" ");
-	return terminalPart ? renderTerminalStyle(terminalPart, colored) : colored;
-}
-
-function renderThemeStyle(theme: ThemeLike, style: ColorSpec, text: string): string {
-	const trimmed = style.trim();
-	if (trimmed === "") return text;
-
-	const tokens = trimmed.split(/\s+/).filter(Boolean);
-	if (tokens.some(isExplicitTerminalColorToken)) return renderTerminalStyle(style, text);
-
-	const color = mapThemeColor(tokens) ?? "text";
-	return safeThemeFg(theme, color, applyThemeModifiers(theme, tokens, text));
+	return applyCompiledStyle(theme, getCompiledStyle("terminal", style), text);
 }
 
 export function renderStyleForSource(
@@ -297,9 +368,7 @@ export function renderStyleForSource(
 	style: ColorSpec,
 	text: string,
 ): string {
-	return source === "terminal"
-		? renderStyle(theme, style, text)
-		: renderThemeStyle(theme, style, text);
+	return applyCompiledStyle(theme, getCompiledStyle(source, style), text);
 }
 
 export function renderStyleForSourceOrFallback(

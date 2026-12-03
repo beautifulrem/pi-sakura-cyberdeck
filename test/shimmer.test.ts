@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import claudeShimmer, {
+  colorSweep,
   completionNotice,
   estimateOutputTokens,
   estimateTextTokens,
   finalTokenReading,
+  formatDigital,
+  formatDuration,
   formatTokenCount,
   isInteractiveTui,
   liveTokenReading,
@@ -301,3 +304,193 @@ test("stall fades the verb toward coral after ~3s without stream updates", async
   assert.ok(reds(stalled) > reds(fresh));
   await h.emit("session_shutdown");
 });
+
+test("formatDuration, formatDigital, and formatTokenCount guard NaN/Infinity/negative inputs", () => {
+  assert.equal(formatDuration(0), "0s");
+  assert.equal(formatDuration(65_000), "1m 5s");
+  assert.equal(formatDuration(Number.NaN), "0s");
+  assert.equal(formatDuration(Number.POSITIVE_INFINITY), "0s");
+  assert.equal(formatDuration(-5_000), "0s");
+
+  assert.equal(formatDigital(0), "00:00");
+  assert.equal(formatDigital(3_661_000), "01:01:01");
+  assert.equal(formatDigital(Number.NaN), "00:00");
+  assert.equal(formatDigital(Number.NEGATIVE_INFINITY), "00:00");
+
+  assert.equal(formatTokenCount(Number.NaN), "0 tokens");
+  assert.equal(formatTokenCount(Number.POSITIVE_INFINITY), "0 tokens");
+});
+
+test("estimateTextTokens ASCII fast-path handles mixed ASCII, BMP, CJK, astral CJK, emoji, symbols, and lone surrogates", () => {
+  assert.equal(estimateTextTokens("abcd"), 1);
+  assert.equal(estimateTextTokens("你好世界"), 4);
+  assert.equal(estimateTextTokens("𠮷"), 1); // astral CJK surrogate pair = 4 units = 1 token
+  assert.equal(estimateTextTokens("😀"), 2); // emoji surrogate pair = 8 units = 2 tokens
+  assert.equal(estimateTextTokens("©®™"), 2); // 3 × 2 = 6 units -> ceil(6/4) = 2
+  assert.equal(estimateTextTokens("\ud800"), 1); // lone high surrogate does not throw
+  assert.equal(estimateTextTokens("\ud800a"), 1); // lone high surrogate followed by ASCII = 2 + 1 = 3 units -> 1
+  assert.equal(estimateOutputTokens({ content: [null as never, { type: "text", text: "abcd" }] }), 1);
+});
+
+test("finalTokenReading skips content scan when normal stop has authoritative reported usage", () => {
+  let contentAccessed = false;
+  const authoritative = {
+    stopReason: "stop",
+    usage: { output: 42, input: 10 },
+    get content() {
+      contentAccessed = true;
+      return [{ type: "text", text: "x".repeat(4000) }];
+    },
+  };
+  assert.deepEqual(finalTokenReading(authoritative), { tokens: 42, estimated: false });
+  assert.equal(contentAccessed, false, "must return early without scanning message.content");
+
+  // Interrupted messages still scan content to protect against stub output usage.
+  let abortedAccessed = false;
+  const aborted = {
+    stopReason: "aborted",
+    usage: { output: 1, input: 10 },
+    get content() {
+      abortedAccessed = true;
+      return [{ type: "text", text: "x".repeat(400) }];
+    },
+  };
+  assert.deepEqual(finalTokenReading(aborted), { tokens: 100, estimated: true });
+  assert.equal(abortedAccessed, true);
+});
+
+test("colorSweep handles none, 256color coalescing, truecolor, and empty text cleanly", () => {
+  setColorMode("none");
+  assert.equal(colorSweep("Brewing...", 3, false), "Brewing...");
+
+  setColorMode("256color");
+  assert.equal(colorSweep("", 0, false), "");
+  const c256 = colorSweep("Brewing...", 2, false, 1);
+  assert.equal(strip(c256), "Brewing...");
+  assert.ok(c256.endsWith("\x1b[39m"));
+  const sgrCount = [...c256.matchAll(/\x1b\[38;5;\d+m/g)].length;
+  assert.ok(sgrCount > 0 && sgrCount < "Brewing...".length, `expected coalesced 256color SGRs, got ${sgrCount}`);
+
+  setColorMode("truecolor");
+  const tc = colorSweep("Brewing...", 2, false, Number.NaN);
+  assert.equal(strip(tc), "Brewing...");
+  assert.ok(!tc.includes("NaN"));
+});
+
+test("text_end skips redundant content scan after deltas, but scans single-shot 0-delta blocks", async () => {
+  const h = harness();
+  await h.emit("agent_start");
+  const message = assistant("", { usage: { output: 1, input: 10 } });
+  await h.emit("message_start", { message });
+  await h.emit("message_update", { message, assistantMessageEvent: { type: "text_start", contentIndex: 0 } });
+  await h.emit("message_update", { message, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "abcd".repeat(10) } });
+  // If text_end re-scanned evt.content with a much larger string, estimate would jump from 10 to 500.
+  await h.emit("message_update", { message, assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "abcd".repeat(500) } });
+  mock.timers.tick(TICK_MS * 15);
+  assert.match(h.last(), /~10 tokens/);
+
+  // Single-shot block with 0 deltas still estimates from evt.content on text_end.
+  await h.emit("message_update", { message, assistantMessageEvent: { type: "text_start", contentIndex: 1 } });
+  await h.emit("message_update", { message, assistantMessageEvent: { type: "text_end", contentIndex: 1, content: "abcd".repeat(20) } });
+  mock.timers.tick(TICK_MS * 20);
+  assert.match(h.last(), /~30 tokens/);
+  await h.emit("session_shutdown");
+});
+
+test("pre-message API errors emit zero completion notices and defensive payload guards never throw", async () => {
+  const h = harness();
+  await h.emit("agent_start");
+  // Malformed payloads must never throw.
+  await h.emit("message_start", {});
+  await h.emit("message_update", {});
+  await h.emit("message_update", { assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: null } });
+  await h.emit("message_update", { assistantMessageEvent: { type: "toolcall_end", contentIndex: 0 } });
+  await h.emit("message_end", {});
+  // Pre-message API error: agent_end with empty messages + agent_settled({ aborted: false }).
+  await h.emit("agent_end", { messages: [] });
+  await h.emit("agent_settled", { aborted: false });
+  assert.equal(h.notices.length, 0, "no false completion notice when no assistant message completed");
+
+  // Retry after error that also fails emits 0 notices.
+  await h.emit("agent_start");
+  await h.emit("message_end", { message: assistant("", { stopReason: "error" }) });
+  await h.emit("agent_end", { messages: [assistant("", { stopReason: "error" })] });
+  await h.emit("agent_start");
+  await h.emit("agent_end", { messages: null });
+  await h.emit("agent_settled", undefined);
+  assert.equal(h.notices.length, 0);
+});
+
+test("ui_prompt_start/end pauses clock and freezes stall timer; session_shutdown and session_start restore UI; turn_start resets activeToolCount", async () => {
+  const h = harness();
+  await h.emit("agent_start");
+  await streamText(h, "hello");
+  mock.timers.tick(TICK_MS);
+  const reds = (s: string) => [...s.matchAll(/38;2;(\d+);/g)].filter((m) => Number(m[1]) === 255).length;
+  const freshReds = reds(h.messages.at(-1)!);
+
+  // Open a blocking dialog for 10s: zero ticks while open, and no coral stall upon resume.
+  await h.emit("ui_prompt_start");
+  const duringPromptCount = h.messages.length;
+  mock.timers.tick(10_000);
+  assert.equal(h.messages.length, duringPromptCount, "zero working message ticks during dialog");
+  await h.emit("ui_prompt_end");
+  mock.timers.tick(TICK_MS);
+  assert.ok(h.messages.length > duringPromptCount, "clock resumes on ui_prompt_end while runActive");
+  assert.equal(reds(h.messages.at(-1)!), freshReds, "stall timer frozen during dialog");
+
+  // Unclosed tool_execution_start followed by turn_start resets activeToolCount so stall works again.
+  await h.emit("tool_execution_start");
+  await h.emit("turn_start");
+  await streamText(h, "hi");
+  mock.timers.tick(6_000);
+  assert.ok(reds(h.messages.at(-1)!) > freshReds, "turn_start reset activeToolCount");
+
+  // Prompt open across agent_end must NOT restart the clock on ui_prompt_end.
+  await h.emit("ui_prompt_start");
+  await h.emit("agent_end", { messages: [] });
+  const afterAgentEnd = h.messages.length;
+  await h.emit("ui_prompt_end");
+  mock.timers.tick(TICK_MS * 5);
+  assert.equal(h.messages.length, afterAgentEnd, "clock stays stopped after agent_end");
+
+  // Mid-run session_shutdown restores UI before dropping ctx_.
+  let clearMessageCalls = 0;
+  const origSetMsg = h.ctx.ui.setWorkingMessage;
+  h.ctx.ui.setWorkingMessage = (m?: string) => {
+    if (m === undefined) clearMessageCalls += 1;
+    origSetMsg(m);
+  };
+  await h.emit("agent_start");
+  assert.notEqual(h.indicators.at(-1), undefined);
+  await h.emit("session_shutdown");
+  assert.equal(clearMessageCalls, 1, "session_shutdown cleared working message");
+  assert.equal(h.indicators.at(-1), undefined, "session_shutdown restored working indicator");
+
+  // Mid-run session_start stops stale clock & restores UI.
+  await h.emit("agent_start");
+  await h.emit("session_start");
+  const afterRestart = h.messages.length;
+  assert.equal(clearMessageCalls, 2, "session_start cleared stale working message");
+  assert.equal(h.indicators.at(-1), undefined);
+  mock.timers.tick(TICK_MS * 5);
+  assert.equal(h.messages.length, afterRestart, "stale timer stopped on session_start");
+});
+
+test("uses monotonic performance.now() clock when Date is unmocked", async (t) => {
+  mock.timers.reset();
+  mock.timers.enable({ apis: ["setInterval"] });
+  let fakePerfNow = 10_000;
+  t.mock.method(performance, "now", () => fakePerfNow);
+
+  const h = harness();
+  await h.emit("agent_start");
+  fakePerfNow += 7_200;
+  await h.emit("message_end", { message: assistant("ok", { stopReason: "stop", usage: { output: 5, input: 10 } }) });
+  await h.emit("agent_end", { messages: [assistant("ok", { stopReason: "stop" })] });
+  await h.emit("agent_settled", { aborted: false });
+
+  assert.equal(h.notices.length, 1);
+  assert.match(strip(h.notices[0]![0]), /^✻ \w+ for 7s$/, "elapsed duration came from monotonic performance.now()");
+});
+

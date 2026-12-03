@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setColorMode } from "../extensions/shared/color";
-import { gradientCacheSize, renderSakuraGradient, splitGraphemes } from "../extensions/zentui/gradient";
+import { stripVTControlCharacters } from "node:util";
+import { getColorMode, setColorMode } from "../extensions/shared/color";
+import {
+	gradientCacheSize,
+	pulsePhase,
+	renderMacaronGauge,
+	renderSakuraFrameGradient,
+	renderSakuraGradient,
+	renderSakuraGradientOpen,
+	splitGraphemes,
+} from "../extensions/zentui/gradient";
 
 test("animated frames never grow the gradient cache", () => {
 	setColorMode("truecolor");
@@ -35,4 +44,97 @@ test("grapheme clusters are painted as one unit", () => {
 	const rendered = renderSakuraGradient(`${TECHNOLOGIST}${E_ACUTE}x`);
 	assert.ok(rendered.includes(TECHNOLOGIST), "ZWJ sequence must not be split by color codes");
 	assert.ok(rendered.includes(E_ACUTE), "combining mark must stay attached");
+});
+
+test("non-finite phases never emit NaN or grow the gradient cache", () => {
+	setColorMode("truecolor");
+	const base = renderSakuraGradient("nan-phase-check", 0);
+	const sizeBefore = gradientCacheSize();
+	const nanRendered = renderSakuraGradient("nan-phase-check", Number.NaN);
+	assert.equal(nanRendered, base);
+	assert.equal(nanRendered.includes("NaN"), false);
+	assert.equal(gradientCacheSize(), sizeBefore);
+
+	const gauge = renderMacaronGauge(50, 10, { phase: Number.NaN });
+	assert.equal(gauge.includes("NaN"), false);
+	assert.equal(Number.isFinite(pulsePhase(Number.NaN, Number.NaN)), true);
+});
+
+test("renderMacaronGauge guards Infinity, NaN, and non-positive widths cleanly", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+	const oneCell = renderMacaronGauge(50, 1);
+	assert.ok(oneCell.length > 0);
+	assert.equal(oneCell.includes("NaN"), false);
+	for (const width of [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN, 0, -5, 0.5]) {
+		const rendered = renderMacaronGauge(50, width);
+		assert.equal(rendered, oneCell, `width=${String(width)}`);
+		assert.equal(rendered.includes("NaN"), false, `width=${String(width)}`);
+	}
+});
+
+test("renderSakuraGradientOpen caches static strings and paintPositions coalesces consecutive ANSI runs", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+	const openA = renderSakuraGradientOpen("├─ ◇ cache-open-probe");
+	const sizeAfterFirst = gradientCacheSize();
+	const openB = renderSakuraGradientOpen("├─ ◇ cache-open-probe");
+	assert.equal(openB, openA);
+	assert.equal(gradientCacheSize(), sizeAfterFirst);
+	assert.ok(!openA.endsWith("\x1b[0m"), "open gradient must not append reset");
+
+	setColorMode("none");
+	assert.equal(renderSakuraGradientOpen("├─ ◇ "), "├─ ◇ ");
+
+	setColorMode("256color");
+	const border = renderSakuraFrameGradient("─".repeat(120));
+	assert.equal(stripVTControlCharacters(border), "─".repeat(120));
+	const escapes = border.match(/\x1b\[38;5;\d+m/g) ?? [];
+	assert.ok(escapes.length > 0 && escapes.length < 40, `expected coalesced 256color runs, got ${escapes.length}`);
+});
+
+test("renderMacaronGauge uses single-span unfilled track, trailing reset, and static cache independent of gradientCacheSize", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+
+	setColorMode("none");
+	assert.equal(renderMacaronGauge(40, 10), "████░░░░░░");
+	assert.equal(renderMacaronGauge(0, 10), "░░░░░░░░░░");
+	assert.equal(renderMacaronGauge(100, 10), "██████████");
+
+	setColorMode("truecolor");
+	const gradSizeBefore = gradientCacheSize();
+	const staticGauge = renderMacaronGauge(30, 10);
+	assert.equal(renderMacaronGauge(30, 10), staticGauge);
+	assert.equal(gradientCacheSize(), gradSizeBefore, "gaugeCache must not perturb gradientCacheSize()");
+	assert.equal(stripVTControlCharacters(staticGauge), "███░░░░░░░");
+	assert.ok(staticGauge.endsWith("\x1b[39m"), "trailing fg reset required for bracket styling");
+	const trackPart = staticGauge.slice(staticGauge.indexOf("░") - 20);
+	assert.equal((trackPart.match(/\x1b\[38;/g) ?? []).length, 1, "unfilled track emitted in one span");
+
+	const fullGauge = renderMacaronGauge(100, 10, { tier: "warning" });
+	assert.ok(fullGauge.endsWith("\x1b[39m"));
+	const animatedGauge = renderMacaronGauge(30, 10, { phase: 0.25 });
+	assert.equal(stripVTControlCharacters(animatedGauge), "███░░░░░░░");
+	assert.ok(animatedGauge.endsWith("\x1b[39m"));
+});
+
+test("renderSakuraGradient cache namespace never collides with open or frame gradient entries", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+
+	const openSample = renderSakuraGradientOpen("collision-probe");
+	const frameSample = renderSakuraFrameGradient("collision-probe");
+	const linOpenKey = renderSakuraGradient("\0open\0collision-probe");
+	const linFrameKey = renderSakuraGradient("\0frame\0collision-probe");
+
+	assert.notEqual(linOpenKey, openSample);
+	assert.notEqual(linFrameKey, frameSample);
+	assert.equal(stripVTControlCharacters(linOpenKey), "\0open\0collision-probe");
+	assert.equal(stripVTControlCharacters(linFrameKey), "\0frame\0collision-probe");
+	assert.ok(linOpenKey.endsWith("\x1b[0m"));
+	assert.ok(linFrameKey.endsWith("\x1b[0m"));
 });

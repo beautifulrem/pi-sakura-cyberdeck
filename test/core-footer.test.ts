@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { mergeConfig, type PolishedTuiConfig } from "../extensions/zentui/config";
 import { footerWantsPulse, installFooter } from "../extensions/zentui/footer";
@@ -12,6 +12,7 @@ import type { LiveContextOverride } from "../extensions/zentui/live-context";
 import { createInitialState } from "../extensions/zentui/state";
 
 const cwd = mkdtempSync(join(tmpdir(), "zentui-core-footer-"));
+after(() => rmSync(cwd, { recursive: true, force: true }));
 
 /** Only the context segment, as plain text. */
 const contextOnly: PolishedTuiConfig = mergeConfig({

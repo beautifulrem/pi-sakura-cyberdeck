@@ -1,7 +1,8 @@
 import { type Theme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { getColorMode, paintFg, type RGB } from "../shared/color";
-import { renderSakuraFrameGradient } from "./gradient";
+import { type ColorMode, getColorMode, paintFg, type RGB } from "../shared/color";
+import { normalizeWidth, sameLines } from "../shared/tui-context";
+import { renderSakuraFrameGradient, splitGraphemes } from "./gradient";
 import { installPrototypePatch } from "./prototype-patch-registry";
 import { safeThemeFg } from "./style";
 
@@ -33,7 +34,8 @@ type ToolExecutionRuntime = {
 	hideComponent?: unknown;
 };
 
-type MouseEventLike = { x: number; y: number; width: number; height: number };
+type MouseEventLike = { type?: unknown; x: number; y: number; width: number; height: number };
+type CardMouseCapture = { x: number; y: number; width: number; height: number };
 
 type CardRender = {
 	width: number;
@@ -109,13 +111,27 @@ function isFrameable(runtime: ToolExecutionRuntime): boolean {
  *   on top of the picture; the image itself is drawn one rail further right, which Pi already
  *   leaves room for (images are at most `width - 2` cells wide).
  */
-function railLine(line: string, innerWidth: number, left: string, right: string): string {
+function railLine(
+	line: string,
+	innerWidth: number,
+	left: string,
+	right: string,
+	colorMode: ColorMode,
+): string {
 	if (isTerminalImageLine(line)) return `${left}${line}`;
 	// A self-rendered tool may return rows wider than the width it was given; clip them so the
 	// right rail stays inside the card instead of being cut off by the terminal.
-	const body = visibleWidth(line) > innerWidth ? truncateToWidth(line, innerWidth, "") : line;
-	const pad = innerWidth - visibleWidth(body);
-	return `${left}${body}${pad > 0 ? " ".repeat(pad) : ""}${right}`;
+	const lineWidth = visibleWidth(line);
+	let body = line;
+	let bodyWidth = lineWidth;
+	if (lineWidth > innerWidth) {
+		body = truncateToWidth(line, innerWidth, "");
+		bodyWidth = visibleWidth(body);
+	}
+	const pad = innerWidth - bodyWidth;
+	const reset =
+		colorMode !== "none" && body.includes("\x1b[") && !body.endsWith("\x1b[0m") ? "\x1b[0m" : "";
+	return `${left}${body}${reset}${pad > 0 ? " ".repeat(pad) : ""}${right}`;
 }
 
 export type DiffStats = { added: number; removed: number };
@@ -130,7 +146,7 @@ export function diffStats(diff: string | undefined): DiffStats | undefined {
 	let removed = 0;
 	let oldLeft = 0;
 	let newLeft = 0;
-	for (const line of diff.split("\n")) {
+	for (const line of diff.split(/\r?\n/)) {
 		const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
 		if (hunk) {
 			oldLeft = Number(hunk[2] ?? 1);
@@ -139,9 +155,16 @@ export function diffStats(diff: string | undefined): DiffStats | undefined {
 		}
 		const inHunk = oldLeft > 0 || newLeft > 0;
 		if (!inHunk && (line.startsWith("+++") || line.startsWith("---"))) continue;
-		if (line.startsWith("+")) { added += 1; newLeft = Math.max(0, newLeft - 1); }
-		else if (line.startsWith("-")) { removed += 1; oldLeft = Math.max(0, oldLeft - 1); }
-		else if (line.startsWith(" ")) { oldLeft = Math.max(0, oldLeft - 1); newLeft = Math.max(0, newLeft - 1); }
+		if (line.startsWith("+")) {
+			added += 1;
+			newLeft = Math.max(0, newLeft - 1);
+		} else if (line.startsWith("-")) {
+			removed += 1;
+			oldLeft = Math.max(0, oldLeft - 1);
+		} else if (line.startsWith(" ") || (inHunk && line === "")) {
+			oldLeft = Math.max(0, oldLeft - 1);
+			newLeft = Math.max(0, newLeft - 1);
+		}
 	}
 	return added || removed ? { added, removed } : undefined;
 }
@@ -179,31 +202,26 @@ function statusText(status: ToolStatus, name: string, stats: DiffStats | undefin
 	return `✓ ${name}${tail} · COMPLETE`;
 }
 
-/** `╭─ label ───╮` fitted to exactly `width` cells (label clipped per character, no ellipsis). */
+/** `╭─ label ───╮` fitted to exactly `width` cells (label clipped per grapheme, no ellipsis). */
 export function frameTop(label: string, width: number): string {
-	if (width <= 1) return width === 1 ? "╭" : "";
-	const inner = width - 2;
+	const safeWidth = normalizeWidth(width);
+	if (safeWidth <= 1) return safeWidth === 1 ? "╭" : "";
+	const inner = safeWidth - 2;
 	let used = 0;
 	let text = "";
-	for (const char of `─ ${label} `) {
-		const w = visibleWidth(char);
+	for (const grapheme of splitGraphemes(`─ ${label} `)) {
+		const w = visibleWidth(grapheme);
 		if (used + w > inner) break;
-		text += char;
+		text += grapheme;
 		used += w;
 	}
-	return `╭${text}${"─".repeat(inner - used)}╮`;
+	return `╭${text}${"─".repeat(Math.max(0, inner - used))}╮`;
 }
 
 export function frameBottom(width: number): string {
-	if (width <= 1) return width === 1 ? "╰" : "";
-	return `╰${"─".repeat(width - 2)}╯`;
-}
-
-function sameLines(a: readonly string[], b: readonly string[]): boolean {
-	if (a.length !== b.length) return false;
-	// Pi's Box/Text caches return the same string objects every frame, so this is an identity scan.
-	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-	return true;
+	const safeWidth = normalizeWidth(width);
+	if (safeWidth <= 1) return safeWidth === 1 ? "╰" : "";
+	return `╰${"─".repeat(safeWidth - 2)}╯`;
 }
 
 function buildCard(
@@ -213,6 +231,7 @@ function buildCard(
 	name: string,
 	stats: DiffStats | undefined,
 	theme: Theme | undefined,
+	colorMode: ColorMode,
 ): { lines: string[]; prefix: number } {
 	const prefix = inner[0] === "" ? 1 : 0; // Pi's Spacer(1) row stays above the frame
 	const role = status === "error" ? "error" : status === "ok" ? "success" : "toolTitle";
@@ -222,16 +241,32 @@ function buildCard(
 	// Sample the entire fitted row once: borders, state words and diff counts share one gradient.
 	lines.push(renderSakuraFrameGradient(frameTop(statusText(status, name, stats), width)));
 	const innerWidth = width - RAIL_COLUMNS;
-	for (let i = prefix; i < inner.length; i++) lines.push(railLine(inner[i]!, innerWidth, left, right));
+	for (let i = prefix; i < inner.length; i++) {
+		lines.push(railLine(inner[i]!, innerWidth, left, right, colorMode));
+	}
 	lines.push(renderSakuraFrameGradient(frameBottom(width)));
 	return { lines, prefix };
 }
 
 /**
  * Map a mouse event on the framed card back to Pi's own layout (inner width, rows without the
- * frame). Returns undefined for frame/rail cells.
+ * frame). Returns undefined for frame/rail cells unless an active press capture is in effect.
  */
-export function mapCardMouseEvent<T extends MouseEventLike>(event: T, card: CardRender): T | undefined {
+export function mapCardMouseEvent<T extends MouseEventLike>(
+	event: T,
+	card: CardRender | undefined,
+	capture?: CardMouseCapture,
+): T | undefined {
+	if (capture && (event.type === "drag" || event.type === "release" || event.type === "move")) {
+		return {
+			...event,
+			x: event.x - capture.x,
+			y: event.y - capture.y,
+			width: capture.width,
+			height: capture.height,
+		};
+	}
+	if (!card) return undefined;
 	const { prefix, inner } = card;
 	const bodyEnd = prefix + 1 + (inner.length - prefix); // exclusive row index of the body
 	let y: number;
@@ -245,23 +280,28 @@ export function mapCardMouseEvent<T extends MouseEventLike>(event: T, card: Card
 
 export function installToolExecutionStyle(getTheme?: () => Theme | undefined): Cleanup {
 	const cards = new WeakMap<object, CardRender>();
+	const captures = new WeakMap<object, CardMouseCapture>();
 
 	const cleanupRender = installPrototypePatch(
 		ToolExecutionComponent.prototype,
 		"render",
 		"tool-execution-render",
 		({ predecessor, receiver, args }) => {
-			const width = args[0];
+			const rawWidth = args[0];
 			const runtime = receiver as ToolExecutionRuntime;
 			const status = toolStatus(runtime);
-			if (
-				typeof width !== "number" ||
-				width < MIN_WIDTH ||
-				status === undefined ||
-				!isFrameable(runtime)
-			) {
+			if (typeof rawWidth !== "number") {
 				cards.delete(receiver as object);
 				return Reflect.apply(predecessor, receiver, args);
+			}
+			const width = normalizeWidth(rawWidth);
+			if (width <= 0) {
+				cards.delete(receiver as object);
+				return [];
+			}
+			if (width < MIN_WIDTH || status === undefined || !isFrameable(runtime)) {
+				cards.delete(receiver as object);
+				return Reflect.apply(predecessor, receiver, width === rawWidth ? args : [width, ...args.slice(1)]);
 			}
 
 			const innerWidth = width - RAIL_COLUMNS;
@@ -274,8 +314,8 @@ export function installToolExecutionStyle(getTheme?: () => Theme | undefined): C
 			const lines = inner as string[];
 			const expanded = runtime.expanded === true;
 			const name = toolLabelName(runtime);
-			const colorMode = getColorMode();
 			const theme = getTheme?.();
+			const colorMode = getColorMode();
 			const role = status === "error" ? "error" : status === "ok" ? "success" : "toolTitle";
 			const statusStyle = theme ? safeThemeFg(theme, role, "x") : "";
 			const stats = statsForResult(runtime.result);
@@ -295,7 +335,7 @@ export function installToolExecutionStyle(getTheme?: () => Theme | undefined): C
 				return cached.lines;
 			}
 
-			const card = buildCard(lines, width, status, name, stats, theme);
+			const card = buildCard(lines, width, status, name, stats, theme, colorMode);
 			cards.set(receiver as object, {
 				width,
 				innerWidth,
@@ -314,32 +354,72 @@ export function installToolExecutionStyle(getTheme?: () => Theme | undefined): C
 		},
 	);
 
-	// Fullscreen click-to-expand: Pi hit-tests with its own row/column layout, so translate
-	// events from the framed card back to it (skip the title row, strip the rail columns).
-	const cleanupMouse = installPrototypePatch(
-		ToolExecutionComponent.prototype,
-		"handleMouse",
-		"tool-execution-mouse",
-		({ predecessor, receiver, args }) => {
-			const event = args[0] as MouseEventLike | undefined;
-			const card = cards.get(receiver as object);
-			if (
-				!card ||
-				!event ||
-				typeof event.x !== "number" ||
-				typeof event.y !== "number" ||
-				event.width !== card.width
-			) {
-				return Reflect.apply(predecessor, receiver, args);
-			}
-			const mapped = mapCardMouseEvent(event, card);
-			if (!mapped) return undefined;
-			return Reflect.apply(predecessor, receiver, [mapped, ...args.slice(1)]);
-		},
-	);
+	// Fullscreen click-to-expand and drag selection: Pi hit-tests with its own row/column layout,
+	// so translate events from the framed card back to it (skip title row, strip rails, and retain
+	// press capture transforms across drag/release onto frame chrome).
+	let cleanupMouse: Cleanup;
+	try {
+		cleanupMouse = installPrototypePatch(
+			ToolExecutionComponent.prototype,
+			"handleMouse",
+			"tool-execution-mouse",
+			({ predecessor, receiver, args }) => {
+				const receiverObj = receiver as object;
+				const event = args[0] as MouseEventLike | undefined;
+				const card = cards.get(receiverObj);
+				const capture = captures.get(receiverObj);
+				const isCapturedEvent =
+					capture !== undefined &&
+					(event?.type === "drag" || event?.type === "release" || event?.type === "move");
+				if (!event || typeof event.x !== "number" || typeof event.y !== "number") {
+					if (event?.type === "release") captures.delete(receiverObj);
+					return Reflect.apply(predecessor, receiver, args);
+				}
+				if (!isCapturedEvent && (!card || event.width !== card.width)) {
+					if (event.type === "release") captures.delete(receiverObj);
+					return Reflect.apply(predecessor, receiver, args);
+				}
+				const mapped = mapCardMouseEvent(event, card, capture);
+				if (!mapped) {
+					if (event.type === "release") captures.delete(receiverObj);
+					return undefined;
+				}
+				try {
+					const result = Reflect.apply(predecessor, receiver, [mapped, ...args.slice(1)]) as
+						| { capture?: unknown }
+						| undefined;
+					if (event.type === "release") {
+						captures.delete(receiverObj);
+					} else if (result && typeof result === "object" && result.capture) {
+						captures.set(receiverObj, {
+							x: event.x - mapped.x,
+							y: event.y - mapped.y,
+							width: mapped.width,
+							height: mapped.height,
+						});
+					} else if (event.type === "press") {
+						captures.delete(receiverObj);
+					}
+					return result;
+				} finally {
+					if (event.type === "release") captures.delete(receiverObj);
+				}
+			},
+		);
+	} catch (error) {
+		try {
+			cleanupRender();
+		} catch {
+			// Best-effort rollback; preserve original install error.
+		}
+		throw error;
+	}
 
 	return () => {
-		cleanupMouse();
-		cleanupRender();
+		try {
+			cleanupMouse();
+		} finally {
+			cleanupRender();
+		}
 	};
 }

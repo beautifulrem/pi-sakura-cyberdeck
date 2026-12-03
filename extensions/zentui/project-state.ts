@@ -68,13 +68,13 @@ export function applyProjectRefreshToState(
 			? { ...runtime, version: sanitizeOptional(runtime.version) }
 			: undefined;
 	}
-	// error: keep previous runtime (already cleared above when cwd changed)
+	// error or aborted: keep previous runtime (already cleared above when cwd changed)
 
 	if (args.packageVersion?.kind === "ok") {
 		// `null` means "no manifest in this cwd"; clear so the segment disappears.
 		state.packageVersion = args.packageVersion.result ?? undefined;
 	}
-	// error: keep previous packageVersion (last-good semantics)
+	// error or aborted: keep previous packageVersion (last-good semantics)
 
 	return args.cwd;
 }

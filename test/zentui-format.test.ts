@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sanitizeDisplayText } from "../extensions/zentui/extension-status";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+	buildContextDisplayLabel,
 	computeUsageTotals,
 	formatCount,
 	formatCwdLabel,
 	getCachedContextUsage,
+	getCachedHomedir,
 	getUsageTotals,
 	invalidateSessionCaches,
 	type UsageSessionEntry,
 } from "../extensions/zentui/format";
 import { cleanVersion, readPackageVersion } from "../extensions/zentui/package-version";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 test("formatCount rolls over cleanly at unit boundaries", () => {
 	const cases: [number, string][] = [
@@ -164,26 +166,32 @@ test("cleanVersion rejects control characters and junk", () => {
 	}
 });
 
-test("package version supports package.json, Cargo.toml, pyproject.toml, composer.json", () => {
+test("package version supports package.json, Cargo.toml, pyproject.toml, composer.json", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "zentui-pkg-"));
-	assert.equal(readPackageVersion(dir), null);
+	const py = mkdtempSync(join(tmpdir(), "zentui-py-"));
+	const php = mkdtempSync(join(tmpdir(), "zentui-php-"));
+	t.after(() => {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(py, { recursive: true, force: true });
+		rmSync(php, { recursive: true, force: true });
+	});
+
+	assert.equal(await readPackageVersion(dir), null);
 	writeFileSync(
 		join(dir, "Cargo.toml"),
 		'[package]\nname = "x"\nversion.workspace = true\n\n[workspace.package]\nversion = "0.4.2" # c\n',
 	);
-	assert.deepEqual(readPackageVersion(dir), { ecosystem: "rust", version: "0.4.2" });
+	assert.deepEqual(await readPackageVersion(dir), { ecosystem: "rust", version: "0.4.2" });
 	writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "1.0.0\u001b]8;;x\u0007" }));
 	// Malicious package.json is ignored; the next manifest wins.
-	assert.deepEqual(readPackageVersion(dir), { ecosystem: "rust", version: "0.4.2" });
+	assert.deepEqual(await readPackageVersion(dir), { ecosystem: "rust", version: "0.4.2" });
 	writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "3.1.4" }));
-	assert.deepEqual(readPackageVersion(dir), { ecosystem: "nodejs", version: "3.1.4" });
+	assert.deepEqual(await readPackageVersion(dir), { ecosystem: "nodejs", version: "3.1.4" });
 
-	const py = mkdtempSync(join(tmpdir(), "zentui-py-"));
 	writeFileSync(join(py, "pyproject.toml"), '[tool.poetry]\nversion = "2.0"\n[project]\nname = "x"\n');
-	assert.deepEqual(readPackageVersion(py), { ecosystem: "python", version: "2.0" });
-	const php = mkdtempSync(join(tmpdir(), "zentui-php-"));
+	assert.deepEqual(await readPackageVersion(py), { ecosystem: "python", version: "2.0" });
 	writeFileSync(join(php, "composer.json"), '{"version": "5.0.1"}');
-	assert.deepEqual(readPackageVersion(php), { ecosystem: "php", version: "5.0.1" });
+	assert.deepEqual(await readPackageVersion(php), { ecosystem: "php", version: "5.0.1" });
 });
 
 test("externally sourced footer text is sanitized", () => {
@@ -191,4 +199,76 @@ test("externally sourced footer text is sanitized", () => {
 	assert.equal(sanitizeDisplayText("feat/\u0007bell"), "feat/bell");
 	assert.equal(formatCwdLabel("/tmp/evil\x1b[31mdir", ""), "evildir");
 	assert.equal(formatCwdLabel("/home/u/proj", "", { mode: "full", home: "/home/u" }), "~/proj");
+});
+
+test("buildContextDisplayLabel skips gauge in text mode and guards non-finite percent", () => {
+	assert.equal(
+		buildContextDisplayLabel({ percent: 42, contextWindow: 200_000, style: "text" }),
+		"42%/200k",
+	);
+	assert.equal(
+		buildContextDisplayLabel({ percent: Number.NaN, contextWindow: 200_000, style: "text" }),
+		"?/200k",
+	);
+	assert.equal(
+		buildContextDisplayLabel({
+			percent: Number.POSITIVE_INFINITY,
+			contextWindow: 200_000,
+			style: "text",
+		}),
+		"?/200k",
+	);
+	assert.equal(
+		buildContextDisplayLabel({ percent: 50, contextWindow: 0, style: "text+gauge" }),
+		"--",
+	);
+	for (const style of ["text", "gauge", "text+gauge"] as const) {
+		for (const badWindow of [
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			Number.NaN,
+			-100,
+		]) {
+			assert.equal(
+				buildContextDisplayLabel({ percent: 50, contextWindow: badWindow, style }),
+				"--",
+				`style=${style} window=${String(badWindow)}`,
+			);
+		}
+	}
+});
+
+test("formatCwdLabel handles Windows case-insensitive home matching and refreshes cached homedir on HOME change", (t) => {
+	assert.equal(
+		formatCwdLabel("c:\\users\\alice\\Projects\\App", "", {
+			mode: "full",
+			home: "C:\\Users\\Alice",
+		}),
+		"~/Projects/App",
+	);
+	assert.equal(
+		formatCwdLabel("c:/users/alice", "", { mode: "full", home: "C:\\Users\\Alice" }),
+		"~",
+	);
+	assert.equal(
+		formatCwdLabel("c:\\users\\alice2\\foo", "", { mode: "full", home: "C:\\Users\\Alice" }),
+		"c:/users/alice2/foo",
+	);
+	if (process.platform !== "win32") {
+		assert.equal(
+			formatCwdLabel("/home/User/proj", "", { mode: "full", home: "/home/user" }),
+			"/home/User/proj",
+		);
+	}
+
+	const savedHome = process.env.HOME;
+	t.after(() => {
+		if (savedHome === undefined) delete process.env.HOME;
+		else process.env.HOME = savedHome;
+		getCachedHomedir();
+	});
+	process.env.HOME = "/tmp/zentui-home-a";
+	assert.equal(formatCwdLabel("/tmp/zentui-home-a/work", "", { mode: "full" }), "~/work");
+	process.env.HOME = "/tmp/zentui-home-b";
+	assert.equal(formatCwdLabel("/tmp/zentui-home-b/work", "", { mode: "full" }), "~/work");
 });
