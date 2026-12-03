@@ -32,7 +32,7 @@ function calculateLiveContextTokens(usage: UsageLike | undefined): number | unde
 		usageComponent(usage.output) +
 		usageComponent(usage.cacheRead) +
 		usageComponent(usage.cacheWrite);
-	return calculated > 0 ? calculated : undefined;
+	return Number.isFinite(calculated) && calculated > 0 ? calculated : undefined;
 }
 
 function liveContextFromMessage(message: unknown): LiveContextOverride | undefined {
@@ -63,6 +63,7 @@ export class LiveContextController {
 	update(message: unknown): boolean {
 		const next = liveContextFromMessage(message);
 		if (!next || !this.lifecycle.isCurrent()) return false;
+		if (this.override?.tokens === next.tokens) return false;
 		this.override = next;
 		const generation = this.lifecycle.currentGeneration();
 		if (this.cancelScheduledRender && this.scheduledGeneration !== generation) {

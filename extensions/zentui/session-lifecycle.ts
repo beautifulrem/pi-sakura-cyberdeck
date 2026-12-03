@@ -21,11 +21,13 @@ export class SessionLifecycle {
 	defer(callback: () => void, delayMs = 0): () => void {
 		if (!this.active) return () => {};
 		const generation = this.generation;
+		const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
 		let canceled = false;
 		const timeout = setTimeout(() => {
 			this.timeouts.delete(timeout);
 			if (!canceled && this.isCurrent(generation)) callback();
-		}, delayMs);
+		}, safeDelay);
+		timeout.unref?.();
 		this.timeouts.add(timeout);
 		return () => {
 			if (canceled) return;

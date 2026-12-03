@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 
-// config.ts resolves its path at import time: point it at a scratch agent dir first.
+// Point config loading at a scratch agent dir and clean it up on exit.
+const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 const agentDir = mkdtempSync(join(tmpdir(), "zentui-core-agent-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 const configFile = join(agentDir, "sakura-cyberdeck-zentui.json");
+after(() => {
+	if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+	rmSync(agentDir, { recursive: true, force: true });
+});
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type CommandHandler = (args: string, ctx: unknown) => Promise<void>;
@@ -45,7 +51,9 @@ async function setup() {
 }
 
 /** A Pi-like UI: setFooter disposes the previous footer before mounting the next (interactive-mode.js). */
-function makeCtx(mode = "tui") {
+function makeCtx(t: { after: (fn: () => void) => void }, mode = "tui") {
+	const cwd = mkdtempSync(join(tmpdir(), "zentui-core-cwd-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const notices: string[] = [];
 	const tui = { renders: 0, invalidations: 0, onInvalidate: () => {} };
 	const tuiHandle = {
@@ -66,7 +74,7 @@ function makeCtx(mode = "tui") {
 	const ctx = {
 		mode,
 		hasUI: mode !== "print",
-		cwd: mkdtempSync(join(tmpdir(), "zentui-core-cwd-")),
+		cwd,
 		model: { provider: "openai", id: "gpt-5", contextWindow: 1000 },
 		// Untrusted: probes never spawn, but every scheduled refresh still asks.
 		isProjectTrusted: () => {
@@ -117,7 +125,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 test("settings that cannot change probes do not force a project rescan", async (t) => {
 	writeFileSync(configFile, "{}");
 	const { emit, run } = await setup();
-	const session = makeCtx();
+	const session = makeCtx(t);
 	t.after(() => emit("session_shutdown", {}, session.ctx));
 	await emit("session_start", {}, session.ctx);
 	await settle();
@@ -129,13 +137,18 @@ test("settings that cannot change probes do not force a project rescan", async (
 	// A setting that changes what is probed still refreshes immediately.
 	await run('format "$cwd $git_branch $package"', session.ctx);
 	assert.equal(session.trustChecks(), before + 1);
+
+	// Adding or removing clock/duration variables must NOT trigger redundant project probes.
+	const afterPackage = session.trustChecks();
+	await run('format "$cwd $git_branch $package $time $session_duration"', session.ctx);
+	assert.equal(session.trustChecks(), afterPackage, "clock/duration changes do not re-run project probes");
 });
 
-test("/zentui toggles outside the TUI start from the saved config", async () => {
+test("/zentui toggles outside the TUI start from the saved config", async (t) => {
 	for (const mode of ["rpc", "print"]) {
 		writeFileSync(configFile, JSON.stringify({ features: { thinkingTrail: false } }));
 		const { emit, run, transformers } = await setup();
-		const session = makeCtx(mode);
+		const session = makeCtx(t, mode);
 		try {
 			await emit("session_start", {}, session.ctx);
 			assert.equal(session.footerFactory(), undefined, `${mode}: no UI is installed`);
@@ -152,10 +165,10 @@ test("/zentui toggles outside the TUI start from the saved config", async () => 
 	writeFileSync(configFile, "{}");
 });
 
-test("a footer replaced by another extension is released, not deleted", async () => {
+test("a footer replaced by another extension is released, not deleted", async (t) => {
 	writeFileSync(configFile, "{}");
 	const { emit, run } = await setup();
-	const session = makeCtx();
+	const session = makeCtx(t);
 	const other: FooterFactory = () => ({ render: () => ["other footer"] });
 	try {
 		await emit("session_start", {}, session.ctx);
@@ -197,10 +210,10 @@ test("a footer replaced by another extension is released, not deleted", async ()
 	}
 });
 
-test("a session restart keeps the new footer live after disposing the old one", async () => {
+test("a session restart keeps the new footer live after disposing the old one", async (t) => {
 	writeFileSync(configFile, "{}");
 	const { emit } = await setup();
-	const session = makeCtx();
+	const session = makeCtx(t);
 	try {
 		await emit("session_start", {}, session.ctx);
 		// A second start without shutdown: mounting the new footer disposes the old instance.
@@ -228,10 +241,10 @@ async function thinkingMarkdown(transformer: Transformer | undefined) {
 	return { markdown, render };
 }
 
-test("toggling the thought trail re-renders already displayed thinking", async () => {
+test("toggling the thought trail re-renders already displayed thinking", async (t) => {
 	writeFileSync(configFile, "{}");
 	const { emit, run, transformers } = await setup();
-	const session = makeCtx();
+	const session = makeCtx(t);
 	try {
 		await emit("session_start", {}, session.ctx);
 		const { markdown, render } = await thinkingMarkdown(transformers[0]);
@@ -253,10 +266,10 @@ test("toggling the thought trail re-renders already displayed thinking", async (
 	}
 });
 
-test("the settings panel re-renders thinking even with no footer or editor", async () => {
+test("the settings panel re-renders thinking even with no footer or editor", async (t) => {
 	writeFileSync(configFile, JSON.stringify({ features: { editor: false, statusLine: false } }));
 	const { emit, run, transformers } = await setup();
-	const session = makeCtx();
+	const session = makeCtx(t);
 	try {
 		await emit("session_start", {}, session.ctx);
 		const { markdown, render } = await thinkingMarkdown(transformers[0]);

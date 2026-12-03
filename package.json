@@ -38,6 +38,7 @@
     "dev:setup": "node scripts/dev-setup.mjs",
     "typecheck": ".dev/node_modules/.bin/tsc -p tsconfig.json",
     "test": "node --no-warnings --import ./test/register.mjs --test \"test/**/*.test.ts\"",
+    "test:e2e": "node e2e/run.mjs --tier=all",
     "verify": "npm run check && npm run typecheck && npm test",
     "pack:check": "npm pack --dry-run"
   },

@@ -55,8 +55,17 @@ function collapse(text: string): string {
 
 /** Keep Markdown/math/link parsing from consuming a prewrapped row or its rails. */
 function literalRow(row: string): string {
-	const runs = row.match(/`+/g) ?? [];
-	const fence = "`".repeat(Math.max(0, ...runs.map((run) => run.length)) + 1);
+	let maxRun = 0;
+	let current = 0;
+	for (let i = 0; i < row.length; i++) {
+		if (row.charCodeAt(i) === 96) {
+			current += 1;
+			if (current > maxRun) maxRun = current;
+		} else {
+			current = 0;
+		}
+	}
+	const fence = "`".repeat(maxRun + 1);
 	return `${fence} ${row} ${fence}`;
 }
 
@@ -69,9 +78,10 @@ export function thinkingSteps(markdown: string): string[] {
 		.filter((line) => line.length > 0);
 }
 
-/** Build the compact trail markdown, or `undefined` when there is nothing to show. */
-export function buildThinkingTrail(markdown: string, availableWidth = DEFAULT_WIDTH): string | undefined {
-	const steps = thinkingSteps(markdown);
+function buildThinkingTrailFromSteps(
+	steps: readonly string[],
+	availableWidth = DEFAULT_WIDTH,
+): string | undefined {
 	if (steps.length === 0) return undefined;
 
 	const width = Number.isFinite(availableWidth) ? Math.floor(availableWidth) : DEFAULT_WIDTH;
@@ -96,14 +106,22 @@ export function buildThinkingTrail(markdown: string, availableWidth = DEFAULT_WI
 		const stepLines = wrapped[i]!;
 		const isLastStep = i === wrapped.length - 1 && complete;
 		for (let j = 0; j < stepLines.length && emitted < MAX_BODY_LINES; j++) {
-			const prefix = j > 0 ? (isLastStep ? RAIL_CONT_LAST : RAIL_CONT) : isLastStep ? RAIL_LAST : RAIL_OPEN;
+			const prefix =
+				j > 0 ? (isLastStep ? RAIL_CONT_LAST : RAIL_CONT) : isLastStep ? RAIL_LAST : RAIL_OPEN;
 			lines.push(literalRow(paintRail(prefix, stepLines[j]!)));
 			emitted += 1;
 		}
 	}
-	if (!complete) lines.push(literalRow(paintRail("╰─ ", truncateToWidth(`… +${totalLines - emitted} more`, width - 3))));
+	if (!complete) {
+		lines.push(literalRow(paintRail("╰─ ", truncateToWidth(`… +${totalLines - emitted} more`, width - 3))));
+	}
 
 	return lines.join(HARD_BREAK);
+}
+
+/** Build the compact trail markdown, or `undefined` when there is nothing to show. */
+export function buildThinkingTrail(markdown: string, availableWidth = DEFAULT_WIDTH): string | undefined {
+	return buildThinkingTrailFromSteps(thinkingSteps(markdown), availableWidth);
 }
 
 export type TaggedSegment =
@@ -113,10 +131,102 @@ export type TaggedSegment =
 /** Tag names models use for inline reasoning. */
 const THINKING_TAG = /^[ \t]{0,3}<(thinking|think|thought)>/i;
 const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?$/;
+const CLOSING_TAGS: Record<string, RegExp> = {
+	thinking: /<\/thinking\s*>/gi,
+	think: /<\/think\s*>/gi,
+	thought: /<\/thought\s*>/gi,
+};
+
+function matchFenceOpen(line: string): string | undefined {
+	const match = FENCE_OPEN.exec(line);
+	if (!match) return undefined;
+	const marker = match[1]!;
+	// CommonMark §4.5: backtick fence info strings cannot contain backticks
+	// (inline spans like ```code``` on a single line do not open a fenced block).
+	if (marker[0] === "`" && line.indexOf("`", match.index + match[0].length) !== -1) {
+		return undefined;
+	}
+	return marker;
+}
 
 function closesFence(line: string, fence: string): boolean {
-	const match = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+	const match = FENCE_CLOSE.exec(line);
 	return !!match && match[1]![0] === fence[0] && match[1]!.length >= fence.length;
+}
+
+function sliceLineWithoutCr(text: string, start: number, newline: number): string {
+	const rawEnd = newline === -1 ? text.length : newline;
+	const end = rawEnd > start && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+	return text.slice(start, end);
+}
+
+/**
+ * Find the matching closing tag starting at `bodyStart`, skipping over any fenced code blocks
+ * opened on subsequent lines inside `<thinking>` so code examples mentioning `</thinking>`
+ * do not terminate the block prematurely.
+ */
+function findClosingTag(
+	markdown: string,
+	bodyStart: number,
+	firstNewline: number,
+	closeRegex: RegExp,
+): { index: number; length: number } | undefined {
+	closeRegex.lastIndex = bodyStart;
+	let closeMatch = closeRegex.exec(markdown);
+	if (!closeMatch) return undefined;
+	// Same-line closing tag: no newline before it, so no fenced block can open.
+	if (firstNewline === -1 || closeMatch.index <= firstNewline) {
+		return { index: closeMatch.index, length: closeMatch[0].length };
+	}
+	const scanStart = firstNewline + 1;
+	let nextBt = markdown.indexOf("```", scanStart);
+	let nextTilde = markdown.indexOf("~~~", scanStart);
+	if (
+		(nextBt === -1 || nextBt >= closeMatch.index) &&
+		(nextTilde === -1 || nextTilde >= closeMatch.index)
+	) {
+		return { index: closeMatch.index, length: closeMatch[0].length };
+	}
+
+	let scanPos = scanStart;
+	let innerFence: string | undefined;
+	while (scanPos < markdown.length) {
+		const nl = markdown.indexOf("\n", scanPos);
+		const rawEnd = nl === -1 ? markdown.length : nl;
+		const scanLine = sliceLineWithoutCr(markdown, scanPos, nl);
+		if (innerFence !== undefined) {
+			if (closesFence(scanLine, innerFence)) innerFence = undefined;
+		} else {
+			const innerOpen = matchFenceOpen(scanLine);
+			if (innerOpen !== undefined) {
+				innerFence = innerOpen;
+			} else {
+				if (closeMatch.index < scanPos) {
+					closeRegex.lastIndex = scanPos;
+					closeMatch = closeRegex.exec(markdown);
+					if (!closeMatch) return undefined;
+				}
+				if (closeMatch.index < rawEnd) {
+					return { index: closeMatch.index, length: closeMatch[0].length };
+				}
+				if (nl !== -1) {
+					const nextPos = nl + 1;
+					if (nextBt !== -1 && nextBt < nextPos) nextBt = markdown.indexOf("```", nextPos);
+					if (nextTilde !== -1 && nextTilde < nextPos) nextTilde = markdown.indexOf("~~~", nextPos);
+					if (
+						(nextBt === -1 || nextBt >= closeMatch.index) &&
+						(nextTilde === -1 || nextTilde >= closeMatch.index)
+					) {
+						return { index: closeMatch.index, length: closeMatch[0].length };
+					}
+				}
+			}
+		}
+		if (nl === -1) break;
+		scanPos = nl + 1;
+	}
+	return undefined;
 }
 
 /**
@@ -125,6 +235,7 @@ function closesFence(line: string, fence: string): boolean {
  * merely mentions the tag is left alone. Returns `undefined` when there is no tagged block.
  */
 export function splitTaggedThinking(markdown: string): TaggedSegment[] | undefined {
+	if (!markdown.includes("<")) return undefined;
 	const segments: TaggedSegment[] = [];
 	let textStart = 0;
 	let pos = 0;
@@ -132,20 +243,20 @@ export function splitTaggedThinking(markdown: string): TaggedSegment[] | undefin
 	let found = false;
 	while (pos < markdown.length) {
 		const newline = markdown.indexOf("\n", pos);
-		const end = newline === -1 ? markdown.length : newline;
-		const line = markdown.slice(pos, end);
+		const line = sliceLineWithoutCr(markdown, pos, newline);
 		if (fence) {
 			if (closesFence(line, fence)) fence = undefined;
 		} else {
-			const fenceOpen = FENCE_OPEN.exec(line);
+			const fenceOpen = matchFenceOpen(line);
 			const open = fenceOpen ? null : THINKING_TAG.exec(line);
 			if (fenceOpen) {
-				fence = fenceOpen[1];
+				fence = fenceOpen;
 			} else if (open) {
 				found = true;
 				if (pos > textStart) segments.push({ kind: "text", text: markdown.slice(textStart, pos) });
 				const bodyStart = pos + open[0].length;
-				const close = new RegExp(`</${open[1]}\\s*>`, "i").exec(markdown.slice(bodyStart));
+				const closeRegex = CLOSING_TAGS[open[1]!.toLowerCase()]!;
+				const close = findClosingTag(markdown, bodyStart, newline, closeRegex);
 				if (!close) {
 					segments.push({
 						kind: "thinking",
@@ -155,10 +266,10 @@ export function splitTaggedThinking(markdown: string): TaggedSegment[] | undefin
 					});
 					return segments;
 				}
-				const closeEnd = bodyStart + close.index + close[0].length;
+				const closeEnd = close.index + close.length;
 				segments.push({
 					kind: "thinking",
-					body: markdown.slice(bodyStart, bodyStart + close.index),
+					body: markdown.slice(bodyStart, close.index),
 					raw: markdown.slice(pos, closeEnd),
 					closed: true,
 				});
@@ -201,9 +312,10 @@ export function buildTaggedThinkingTrail(
 			pieces.push(trimBlankLines(segment.raw));
 			continue;
 		}
+		const steps = thinkingSteps(segment.body);
 		// An empty `<thinking></thinking>` simply disappears.
-		if (thinkingSteps(segment.body).length === 0) continue;
-		const trail = buildThinkingTrail(segment.body, availableWidth);
+		if (steps.length === 0) continue;
+		const trail = buildThinkingTrailFromSteps(steps, availableWidth);
 		// Too narrow for the rails: let Pi render the original text.
 		if (trail === undefined) return undefined;
 		pieces.push(trail);

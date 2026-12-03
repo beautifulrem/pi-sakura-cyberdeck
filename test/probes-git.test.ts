@@ -7,6 +7,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -37,6 +38,7 @@ function shimGit(t: { after: (fn: () => void) => void }, git: string): () => str
 	process.env.PATH = `${bin}${delimiter}${originalPath ?? ""}`;
 	t.after(() => {
 		process.env.PATH = originalPath;
+		rmSync(root, { recursive: true, force: true });
 	});
 	let seen = 0;
 	return () => {
@@ -58,8 +60,9 @@ test(
 	async (t) => {
 		const spawned = shimGit(t, git ?? "git");
 		const dir = mkdtempSync(join(tmpdir(), "zentui-norepo-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
 		assert.deepEqual(await readGitStatus(dir, ALL_PROBES), { kind: "not_a_repo" });
-		assert.deepEqual(spawned(), ["rev-parse --git-dir"]);
+		assert.deepEqual(spawned(), ["rev-parse --is-inside-work-tree --git-dir"]);
 	},
 );
 
@@ -69,6 +72,7 @@ test(
 	async (t) => {
 		const spawned = shimGit(t, git ?? "git");
 		const dir = mkdtempSync(join(tmpdir(), "zentui-repo-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
 		const run = (...args: string[]) =>
 			execFileSync(git ?? "git", ["-c", "user.name=t", "-c", "user.email=t@e", ...args], {
 				cwd: dir,
@@ -98,10 +102,110 @@ test(
 
 		// A symlinked path has no .git on its lexical ancestors: the probes wait for
 		// rev-parse instead of starting with it, and the result is the same.
-		const link = join(mkdtempSync(join(tmpdir(), "zentui-link-")), "sub");
+		const linkRoot = mkdtempSync(join(tmpdir(), "zentui-link-"));
+		t.after(() => rmSync(linkRoot, { recursive: true, force: true }));
+		const link = join(linkRoot, "sub");
 		symlinkSync(join(dir, "sub"), link);
 		const viaLink = await readGitStatus(link, ALL_PROBES);
 		assert.deepEqual(viaLink, result);
-		assert.equal(spawned()[0], "rev-parse --git-dir");
+		assert.equal(spawned()[0], "rev-parse --is-inside-work-tree --git-dir");
 	},
 );
+
+test("bare repositories and .git subdirectories return not_a_repo across all probe combinations", async (t) => {
+	if (!git) return;
+	const root = mkdtempSync(join(tmpdir(), "zentui-bare-"));
+	const bareDir = join(root, "bare");
+	const repoDir = join(root, "repo");
+	mkdirSync(bareDir);
+	mkdirSync(repoDir);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	execFileSync(git, ["init", "--bare", "-q"], { cwd: bareDir });
+	assert.deepEqual(await readGitStatus(bareDir, ALL_PROBES), { kind: "not_a_repo" });
+	assert.deepEqual(await readGitStatus(bareDir, { readState: true, readStatus: false }), {
+		kind: "not_a_repo",
+	});
+	assert.deepEqual(await readGitStatus(bareDir, { readMetrics: true, readStatus: false }), {
+		kind: "not_a_repo",
+	});
+
+	execFileSync(git, ["init", "-q", "-b", "main"], { cwd: repoDir });
+	const dotGit = join(repoDir, ".git");
+	writeFileSync(join(dotGit, "MERGE_HEAD"), "0123456789abcdef0123456789abcdef01234567\n");
+	assert.deepEqual(await readGitStatus(dotGit, { readState: true, readStatus: false }), {
+		kind: "not_a_repo",
+	});
+	assert.deepEqual(await readGitStatus(dotGit, { readMetrics: true, readStatus: false }), {
+		kind: "not_a_repo",
+	});
+	assert.deepEqual(await readGitStatus(dotGit, ALL_PROBES), { kind: "not_a_repo" });
+});
+
+test("readGitStatus detects all 6 git operation states in Starship priority order", async (t) => {
+	if (!git) return;
+	const repo = mkdtempSync(join(tmpdir(), "zentui-opstate-"));
+	t.after(() => rmSync(repo, { recursive: true, force: true }));
+	execFileSync(git, ["init", "-q", "-b", "main"], { cwd: repo });
+	const gitDir = join(repo, ".git");
+
+	const check = async (expected: string | undefined) => {
+		const res = await readGitStatus(repo, { readState: true });
+		assert.equal(res.kind, "ok");
+		if (res.kind === "ok") assert.equal(res.status.gitStateLabel, expected);
+	};
+
+	await check(undefined);
+	writeFileSync(join(gitDir, "BISECT_LOG"), "x");
+	await check("BISECTING");
+	writeFileSync(join(gitDir, "REVERT_HEAD"), "abc");
+	await check("REVERTING");
+	writeFileSync(join(gitDir, "CHERRY_PICK_HEAD"), "abc");
+	await check("CHERRY-PICKING");
+	writeFileSync(join(gitDir, "MERGE_HEAD"), "abc");
+	await check("MERGING");
+
+	mkdirSync(join(gitDir, "rebase-apply"));
+	writeFileSync(join(gitDir, "rebase-apply", "next"), "1\n");
+	writeFileSync(join(gitDir, "rebase-apply", "last"), "4\n");
+	await check("REBASING 1/4");
+
+	mkdirSync(join(gitDir, "rebase-merge"));
+	await check("REBASING");
+	writeFileSync(join(gitDir, "rebase-merge", "msgnum"), "3\n");
+	writeFileSync(join(gitDir, "rebase-merge", "end"), "7\n");
+	await check("REBASING 3/7");
+});
+
+test("readGitStatus honors pre-aborted and in-flight AbortSignal cleanly with zero unhandled rejections", async (t) => {
+	if (!git) return;
+	const root = mkdtempSync(join(tmpdir(), "zentui-git-abort-"));
+	const bin = join(root, "bin");
+	const repo = join(root, "repo");
+	mkdirSync(bin);
+	mkdirSync(repo);
+	const savedPath = process.env.PATH;
+	t.after(() => {
+		process.env.PATH = savedPath;
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	execFileSync(git, ["init", "-q", "-b", "main"], { cwd: repo });
+	const preAborted = new AbortController();
+	preAborted.abort();
+	assert.deepEqual(await readGitStatus(repo, { ...ALL_PROBES, signal: preAborted.signal }), {
+		kind: "aborted",
+	});
+
+	writeFileSync(join(bin, "git"), "#!/bin/sh\nsleep 5\n");
+	chmodSync(join(bin, "git"), 0o755);
+	process.env.PATH = `${bin}${delimiter}${savedPath ?? ""}`;
+
+	const controller = new AbortController();
+	const startedAt = performance.now();
+	const timer = setTimeout(() => controller.abort(), 40);
+	const res = await readGitStatus(repo, { ...ALL_PROBES, signal: controller.signal });
+	clearTimeout(timer);
+	assert.deepEqual(res, { kind: "aborted" });
+	assert.ok(performance.now() - startedAt < 1_000, "git abort must kill child processes promptly");
+});

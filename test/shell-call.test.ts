@@ -103,3 +103,119 @@ test("shell call display strips hostile terminal controls and invalid arguments 
 	assert.deepEqual(invalid.render(80).map((line) => strip(line).trimEnd()), ["$ native"]);
 	assert.doesNotThrow(() => registerShellCallRenderer({} as never, () => true), "older hosts stay native");
 });
+
+test("shell call preserves frozen readonly string[] identity on disabled passthrough and guards invalid widths", (t) => {
+	let resolver!: ToolRendererResolver;
+	let enabled = false;
+	const frozenNativeLines: readonly string[] = Object.freeze(["$ native-frozen"]);
+	const seenNativeWidths: number[] = [];
+	const original = {
+		renderCall: () => ({
+			render: (width: number) => {
+				seenNativeWidths.push(width);
+				return frozenNativeLines;
+			},
+			invalidate() {},
+		}),
+	};
+	registerShellCallRenderer({ registerToolRenderer(fn: ToolRendererResolver) { resolver = fn; } } as never, () => enabled);
+	const renderers = resolver("bash", () => original as never)!;
+	const context = { expanded: false, state: {} } as unknown as CallContext;
+	const component = renderers.renderCall!({ command: "echo ok" }, theme, context);
+	assert.equal(component.render(80), frozenNativeLines, "passthrough preserves exact readonly array identity");
+	assert.deepEqual(seenNativeWidths, [80]);
+
+	const invalidWidths = [-5, 0, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+	for (const width of invalidWidths) {
+		assert.deepEqual(component.render(width), [], `disabled mock w=${String(width)}`);
+	}
+	assert.deepEqual(seenNativeWidths, [80], "invalid widths must never invoke native renderer");
+
+	enabled = true;
+	for (const width of invalidWidths) {
+		assert.deepEqual(component.render(width), [], `enabled mock w=${String(width)}`);
+	}
+
+	if (typeof host.createBashToolDefinition !== "function") {
+		t.skip("host has no standalone shell definition factory");
+		return;
+	}
+	let realResolver!: ToolRendererResolver;
+	let realEnabled = false;
+	registerShellCallRenderer({ registerToolRenderer(fn: ToolRendererResolver) { realResolver = fn; } } as never, () => realEnabled);
+	const native = host.createBashToolDefinition("/tmp");
+	const realRenderers = realResolver("bash", () => native as never)!;
+	const realComponent = realRenderers.renderCall!({ command: "echo hi" }, theme, context);
+	assert.ok(realComponent.render(80).length > 0, "disabled real native bash renders valid width");
+	for (const width of invalidWidths) {
+		assert.deepEqual(realComponent.render(width), [], `disabled real bash w=${String(width)}`);
+	}
+	realEnabled = true;
+	assert.ok(realComponent.render(80).length > 0, "enabled real bash renders valid width");
+	for (const width of invalidWidths) {
+		assert.deepEqual(realComponent.render(width), [], `enabled real bash w=${String(width)}`);
+	}
+});
+
+test("shell call WeakMap theme signature cache avoids repeated theme.fg calls, caches NaN timeout, and falls back when highlightCode throws", (t) => {
+	const oldMode = getColorMode();
+	t.after(() => setColorMode(oldMode));
+	setColorMode("truecolor");
+
+	let fgCalls = 0;
+	const spyTheme = {
+		fg: (_role: string, text: string) => {
+			fgCalls += 1;
+			return text;
+		},
+	} as never;
+
+	const h = setup();
+	const comp = h.renderers.renderCall!({ command: "echo hi", timeout: Number.NaN }, spyTheme, h.context);
+	const first = comp.render(80);
+	const callsAfterFirst = fgCalls;
+	assert.ok(callsAfterFirst > 0);
+
+	// Repeat render with identical NaN timeout hits cache with 0 extra theme.fg calls!
+	const second = comp.render(80);
+	assert.equal(second, first, "Object.is timeout comparison must hit cache on NaN");
+	assert.equal(fgCalls, callsAfterFirst, "WeakMap theme signature cache avoids re-probing theme.fg");
+
+	// invalidate() clears theme cache entry and frame cache.
+	comp.invalidate();
+	const afterInv = comp.render(80);
+	assert.notEqual(afterInv, first);
+	assert.ok(fgCalls > callsAfterFirst, "invalidate() must refresh theme signature");
+
+	// Global Pi theme switch invalidates syntax cache even with a constant mock theme.
+	const piThemeKey = Symbol.for("@earendil-works/pi-coding-agent:theme");
+	const savedGlobalTheme = (globalThis as Record<symbol, unknown>)[piThemeKey];
+	try {
+		initTheme("light");
+		const afterGlobalTheme = comp.render(80);
+		assert.notEqual(afterGlobalTheme, afterInv, "global Pi theme change must invalidate syntax cache");
+
+		// Uninitialized global theme causes highlightCode() to throw -> graceful multi-line plain fallback!
+		delete (globalThis as Record<symbol, unknown>)[piThemeKey];
+		const multi = h.renderers.renderCall!(
+			{ command: "echo line1\necho line2" },
+			spyTheme,
+			h.context,
+		);
+		const fallback = multi.render(80).map(strip);
+		assert.deepEqual(fallback, ["❯ echo line1", "  echo line2"]);
+	} finally {
+		(globalThis as Record<symbol, unknown>)[piThemeKey] = savedGlobalTheme;
+	}
+
+	// Powershell prompt hanging indent uses visibleWidth("PS>") + 1 = 4 spaces.
+	const psRenderers = h.resolver("powershell", () => h.original)!;
+	const psComp = psRenderers.renderCall!(
+		{ command: "Write-Host one\nWrite-Host two" },
+		spyTheme,
+		h.context,
+	);
+	const psLines = psComp.render(80).map(strip);
+	assert.equal(psLines[0], "PS> Write-Host one");
+	assert.equal(psLines[1], "    Write-Host two");
+});

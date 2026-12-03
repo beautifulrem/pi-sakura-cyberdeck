@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	collectFormatVariables,
 	parseFooterFormat,
 	renderFormatSplit,
 	stripOrphanSeparators,
@@ -96,4 +97,50 @@ test("styled $sep units still collapse and strip as a whole", () => {
 	]) {
 		assert.equal(stripOrphanSeparators(`${sep}${a}${sep}${sep}${a}${sep}`, "›"), `${a}${sep}${a}`);
 	}
+});
+
+test("deeply nested groups parse, collect variables, and render iteratively without stack overflow", () => {
+	const unclosed = parseFooterFormat("(".repeat(15_000));
+	assert.deepEqual(renderFormatSplit(unclosed, () => "X"), { left: "", middle: "", right: "" });
+	assert.equal(collectFormatVariables(unclosed).size, 0);
+
+	const wrapped = parseFooterFormat(`${"(".repeat(15_000)}$a${")".repeat(15_000)}`);
+	assert.deepEqual(renderFormatSplit(wrapped, (name) => (name === "a" ? "A" : "")), {
+		left: "A",
+		middle: "",
+		right: "",
+	});
+	const vars = collectFormatVariables(wrapped);
+	assert.deepEqual([...vars], ["a"]);
+	assert.equal(collectFormatVariables(wrapped), vars, "collectFormatVariables WeakMap caches per AST");
+});
+
+test("stripOrphanSeparators runs in linear time on adversarial inputs and handles many glyphs", () => {
+	const t0 = performance.now();
+	assert.equal(stripOrphanSeparators(`${" |  ".repeat(3_000)}X`, "›"), "X");
+	assert.equal(stripOrphanSeparators(`A${" | ".repeat(3_000)}B`, "›"), "A | B");
+	assert.equal(stripOrphanSeparators(`A${" |  ".repeat(3_000)}B`, "›"), "A |  B");
+	assert.equal(
+		stripOrphanSeparators(`${"\x1b[31m".repeat(2_000)} | X`, "›"),
+		`${"\x1b[31m".repeat(2_000)} | X`,
+	);
+	assert.equal(stripOrphanSeparators(`${" ".repeat(20_000)}|X`, "›"), "|X");
+	const elapsedMs = performance.now() - t0;
+	assert.ok(elapsedMs < 200, `adversarial stripOrphanSeparators took ${elapsedMs.toFixed(1)}ms`);
+
+	for (let i = 0; i < 40; i++) {
+		const glyph = `G${i}`;
+		assert.equal(stripOrphanSeparators(` ${glyph} A ${glyph} `, glyph), "A");
+	}
+});
+
+test("stripOrphanSeparators strips outer separators separated by leading/trailing whitespace", () => {
+	const styledSep = "\x1b[38;5;244m › \x1b[0m";
+	assert.equal(stripOrphanSeparators(`A | ${styledSep} `, "›"), "A");
+	assert.equal(stripOrphanSeparators(` ${styledSep} | A`, "›"), "A");
+	assert.equal(stripOrphanSeparators(` \t ${styledSep} | A |  |  | B | ${styledSep}  `, "›"), "A | B");
+	assert.equal(
+		stripOrphanSeparators(`\x1b[38;5;200mAAA\x1b[39m | ${styledSep} `, "›"),
+		"\x1b[38;5;200mAAA\x1b[39m",
+	);
 });

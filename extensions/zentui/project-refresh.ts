@@ -1,4 +1,5 @@
-import type { PolishedTuiConfig } from "./config";
+import { FOOTER_FORMAT_ALIASES, type PolishedTuiConfig } from "./config";
+import { collectFormatVariables, parseFooterFormat } from "./footer-format";
 import type { ReadGitStatusOptions } from "./git";
 
 export type StopProjectRefreshInterval = () => void;
@@ -27,7 +28,7 @@ export function startProjectRefreshInterval(
 }
 
 export function createProjectRefreshScheduler<T>(
-	refresh: (target: T) => Promise<void>,
+	refresh: (target: T, signal: AbortSignal) => Promise<void>,
 	afterRefresh: () => void,
 	throttleMs = PROJECT_REFRESH_THROTTLE_MS,
 ): ProjectRefreshScheduler<T> {
@@ -38,6 +39,7 @@ export function createProjectRefreshScheduler<T>(
 	let pendingTarget: T | undefined;
 	let delayedRefresh: ReturnType<typeof setTimeout> | undefined;
 	let lastRefreshStartedAt: number | undefined;
+	let inFlightController: AbortController | undefined;
 	let generation = 0;
 
 	const clearDelayedRefresh = () => {
@@ -52,27 +54,37 @@ export function createProjectRefreshScheduler<T>(
 			refreshPending = true;
 			pendingForce ||= force;
 			pendingTarget = target;
+			if (force) inFlightController?.abort();
 			return;
 		}
 
 		const currentGeneration = generation;
+		const controller = new AbortController();
+		inFlightController = controller;
 		refreshInFlight = true;
 		lastRefreshStartedAt = Date.now();
-		void refresh(target)
+		let task: Promise<void>;
+		try {
+			task = Promise.resolve(refresh(target, controller.signal));
+		} catch {
+			task = Promise.resolve();
+		}
+		void task
 			.catch(() => undefined)
 			.finally(() => {
 				if (currentGeneration !== generation) return;
+				if (inFlightController === controller) inFlightController = undefined;
 				refreshInFlight = false;
-				afterRefresh();
+				if (!controller.signal.aborted) afterRefresh();
 				if (refreshPending) {
 					refreshPending = false;
 					const nextTarget = pendingTarget ?? target;
 					pendingTarget = undefined;
-					// A forced request (session start, config change) must not wait out the
-					// throttle just because it arrived while another refresh was running.
-					const force = pendingForce;
+					// A forced request (session start, config change, cwd change) must not wait
+					// out the throttle just because it arrived while another refresh was running.
+					const nextForce = pendingForce;
 					pendingForce = false;
-					schedule(nextTarget, { force });
+					schedule(nextTarget, { force: nextForce });
 				}
 			});
 	};
@@ -104,6 +116,8 @@ export function createProjectRefreshScheduler<T>(
 		schedule,
 		stop() {
 			generation += 1;
+			inFlightController?.abort();
+			inFlightController = undefined;
 			clearDelayedRefresh();
 			refreshInFlight = false;
 			refreshPending = false;
@@ -125,8 +139,15 @@ export type ProjectProbePlan = {
 	duration: boolean;
 };
 
-function formatUses(format: string, names: string): boolean {
-	return new RegExp(`\\$\\{?(?:${names})\\b`).test(format);
+function collectCanonicalFormatVars(format: string): Set<string> {
+	const canonicalVars = new Set<string>();
+	for (const raw of collectFormatVariables(parseFooterFormat(format))) {
+		const canonical = Object.hasOwn(FOOTER_FORMAT_ALIASES, raw)
+			? FOOTER_FORMAT_ALIASES[raw]!
+			: raw;
+		canonicalVars.add(canonical);
+	}
+	return canonicalVars;
 }
 
 /**
@@ -137,17 +158,18 @@ function formatUses(format: string, names: string): boolean {
 export function planProjectProbes(config: PolishedTuiConfig): ProjectProbePlan {
 	const format = config.footerFormat;
 	const segments = config.footerSegments;
-	const visible = format
+	const vars = format ? collectCanonicalFormatVars(format) : undefined;
+	const visible = vars
 		? {
-				status: formatUses(format, "git_status|status"),
-				state: formatUses(format, "git_state|state"),
-				commit: formatUses(format, "git_commit|commit"),
-				tag: formatUses(format, "git_tag|tag"),
-				metrics: formatUses(format, "git_metrics|git_added|git_deleted"),
-				runtime: formatUses(format, "runtime"),
-				packageVersion: formatUses(format, "package|package_version"),
-				clock: formatUses(format, "time"),
-				duration: formatUses(format, "session_duration|duration"),
+				status: vars.has("git_status"),
+				state: vars.has("git_state"),
+				commit: vars.has("git_commit"),
+				tag: vars.has("git_tag"),
+				metrics: vars.has("git_metrics") || vars.has("git_added") || vars.has("git_deleted"),
+				runtime: vars.has("runtime"),
+				packageVersion: vars.has("package") || vars.has("package_version"),
+				clock: vars.has("time"),
+				duration: vars.has("session_duration"),
 			}
 		: {
 				status: segments.gitStatus,

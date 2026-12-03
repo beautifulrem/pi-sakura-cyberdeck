@@ -5,7 +5,7 @@ import { getColorMode, setColorMode } from "../extensions/shared/color";
 import { defaultConfig } from "../extensions/zentui/config";
 import { SAKURA_MACARON_GRADIENT } from "../extensions/zentui/gradient";
 import { registerZentuiSettingsCommand } from "../extensions/zentui/settings-command";
-import { renderStyleForSource } from "../extensions/zentui/style";
+import { renderStyleForSource, styleCacheSize } from "../extensions/zentui/style";
 
 const identity = (text: string) => text;
 const markerTheme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>`, bold: identity, italic: identity, underline: identity };
@@ -79,4 +79,38 @@ test("colour-source descriptions say hex defaults are not remapped", async () =>
 	}
 	assert.match(editor!, /rail/i, "the sent-message rail follows the theme");
 	assert.match(editor!, /gradient/i, "Sakura gradient borders are kept");
+});
+
+test("style cache is bounded, theme-independent, maps dim to dim, and preserves mixed theme+bg specs", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+
+	const themeA = { fg: (c: string, text: string) => `<A:${c}>${text}</A:${c}>` };
+	const themeB = { fg: (c: string, text: string) => `<B:${c}>${text}</B:${c}>` };
+
+	assert.equal(renderStyleForSource(themeA, "theme", "bold green", "x"), "<A:success>x</A:success>");
+	assert.equal(
+		renderStyleForSource(themeB, "theme", "bold green", "x"),
+		"<B:success>x</B:success>",
+		"cached compiled style must never leak previous theme instance",
+	);
+
+	assert.equal(renderStyleForSource(markerTheme, "theme", "dim", "x"), "<dim>x</dim>");
+	assert.equal(renderStyleForSource(markerTheme, "theme", "bold dimmed", "x"), "<dim>x</dim>");
+	assert.equal(renderStyleForSource(markerTheme, "theme", "red dimmed", "x"), "<error>x</error>");
+
+	const mixedNamedBg = renderStyleForSource(markerTheme, "theme", "accent bg:blue", "x");
+	assert.equal(mixedNamedBg, "\x1b[44m<accent>x</accent>\x1b[0m");
+	const mixedHexBg = renderStyleForSource(markerTheme, "theme", "bold accent bg:#112233", "x");
+	assert.equal(mixedHexBg, "\x1b[1;48;2;17;34;51m<accent>x</accent>\x1b[0m");
+
+	for (let i = 0; i < 300; i++) {
+		renderStyleForSource(markerTheme, "terminal", `fg:${i % 256} ${i % 2 ? "bold" : "italic"} ${" ".repeat(i % 4)}`, "x");
+	}
+	assert.ok(styleCacheSize() <= 128, `styleCacheSize()=${styleCacheSize()} exceeded 128`);
+
+	setColorMode("256color");
+	renderStyleForSource(markerTheme, "terminal", "#F2A7C6", "x");
+	assert.equal(styleCacheSize(), 1, "color mode switch clears style cache");
 });

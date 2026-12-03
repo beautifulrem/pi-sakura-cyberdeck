@@ -99,7 +99,7 @@ Other editor extensions (e.g. `pi-fff`) keep their input and autocomplete inside
 
 ## Requirements
 
-- Pi **>= 0.87.1** (tested on 0.87.1, 0.99.1 and 1.5.2)
+- Pi **>= 0.87.1** (tested on 0.87.1, 0.99.1, 1.5.2 and 1.7.0)
 - Dark terminal background (the theme does not paint a background)
 - Truecolor recommended; 256-color terminals get the nearest palette colors, `NO_COLOR` disables the pack’s own colors
 - Nerd Font for the default icons (`icons.mode: "ascii"` works without)
@@ -256,6 +256,7 @@ See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.2.
 ```bash
 npm run dev:setup     # installs Pi + TypeScript into .dev/ (not shipped, no package deps)
 npm run verify        # package check + strict typecheck + unit tests
+npm run test:e2e      # end-to-end suite against the installed Pi host
 PI_HOST_ROOT=/path/to/node_modules/@earendil-works/pi-coding-agent npm test   # test against another Pi
 ```
 

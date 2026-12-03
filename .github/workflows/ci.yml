@@ -33,5 +33,8 @@ jobs:
       - name: Check, typecheck, and test
         run: npm run verify
 
+      - name: Run E2E tests
+        run: npm run test:e2e
+
       - name: Check package tarball
         run: npm run pack:check

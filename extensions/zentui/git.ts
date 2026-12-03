@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { access, readFile, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 const GIT_COMMAND_TIMEOUT_MS = 3_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const MAX_STATE_FILE_BYTES = 4_096;
+const MAX_WORKTREE_WALK_DEPTH = 64;
 /** Never let the footer take git's index lock or run a repo-configured fsmonitor hook. */
 const GIT_BASE_ARGS = ["-c", "core.fsmonitor=false"] as const;
 
@@ -52,7 +54,8 @@ export type GitStatusSummary = {
 export type GitReadResult =
 	| { kind: "ok"; status: GitStatusSummary }
 	| { kind: "not_a_repo" }
-	| { kind: "error" };
+	| { kind: "error" }
+	| { kind: "aborted" };
 
 export type GitStatePaths = {
 	rebaseMerge?: boolean;
@@ -85,6 +88,93 @@ export function emptyGitStatus(): GitStatusSummary {
 	};
 }
 
+type PorcelainBranchMeta = {
+	oid: string | null;
+	sawBranchHead: boolean;
+	detached: boolean;
+};
+
+function parsePorcelainHeader(
+	line: string,
+	status: GitStatusSummary,
+	meta: PorcelainBranchMeta,
+): void {
+	if (line.startsWith("# branch.oid ")) {
+		const value = line.slice("# branch.oid ".length).trim();
+		if (value && value !== "(initial)") meta.oid = value;
+		return;
+	}
+	if (line.startsWith("# branch.head ")) {
+		meta.sawBranchHead = true;
+		const branch = line.slice("# branch.head ".length).trim();
+		if (branch === "(detached)") {
+			meta.detached = true;
+			status.branch = undefined;
+		} else if (branch) {
+			status.branch = branch;
+		}
+		return;
+	}
+	if (line.startsWith("# branch.ab ")) {
+		const match = line.match(/\+(\d+)\s+-(\d+)/);
+		if (match) {
+			status.ahead = Number(match[1]);
+			status.behind = Number(match[2]);
+		}
+		return;
+	}
+	if (line.startsWith("# stash ")) {
+		const count = Number(line.slice("# stash ".length).trim());
+		if (Number.isInteger(count) && count >= 0) status.stashed = count;
+	}
+}
+
+function applyPorcelainXY(status: GitStatusSummary, x: string, y: string): void {
+	switch (x) {
+		case "R":
+			status.renamed += 1;
+			break;
+		case "D":
+			status.deleted += 1;
+			break;
+		case "T":
+			status.typechanged += 1;
+			break;
+		case ".":
+		case " ":
+			break;
+		default:
+			status.staged += 1;
+			break;
+	}
+	if (y === "M") status.modified += 1;
+	else if (y === "D") status.deleted += 1;
+	else if (y === "T") status.typechanged += 1;
+}
+
+function parsePorcelainEntryAt(
+	text: string,
+	start: number,
+	end: number,
+	status: GitStatusSummary,
+): void {
+	if (end - start < 2 || text.charCodeAt(start + 1) !== 32 /* ' ' */) return;
+	const tag = text.charCodeAt(start);
+	if (tag === 63 /* '?' */) {
+		status.untracked += 1;
+		return;
+	}
+	if (tag === 117 /* 'u' */) {
+		status.conflicted += 1;
+		return;
+	}
+	if (tag === 49 /* '1' */ || tag === 50 /* '2' */) {
+		const x = start + 2 < end ? text[start + 2]! : ".";
+		const y = start + 3 < end ? text[start + 3]! : ".";
+		applyPorcelainXY(status, x, y);
+	}
+}
+
 /**
  * Parse `git status --porcelain=2 --branch [--show-stash]` output. The
  * `# stash <n>` header (git ≥ 2.35) sets `stashed`; `stashCount` is used when
@@ -93,66 +183,29 @@ export function emptyGitStatus(): GitStatusSummary {
 export function parseGitStatusPorcelain(stdoutText: string, stashCount = 0): GitStatusSummary {
 	const status = emptyGitStatus();
 	status.stashed = stashCount;
+	const meta: PorcelainBranchMeta = { oid: null, sawBranchHead: false, detached: false };
 
-	let oid: string | null = null;
-	let sawBranchHead = false;
-	let detached = false;
-
-	for (const line of stdoutText.split(/\r?\n/)) {
-		if (!line) continue;
-		if (line.startsWith("#")) {
-			if (line.startsWith("# branch.oid ")) {
-				const value = line.slice("# branch.oid ".length).trim();
-				if (value && value !== "(initial)") oid = value;
-			} else if (line.startsWith("# branch.head ")) {
-				sawBranchHead = true;
-				const branch = line.slice("# branch.head ".length).trim();
-				if (branch === "(detached)") {
-					detached = true;
-					status.branch = undefined;
-				} else if (branch) {
-					status.branch = branch;
-				}
-			} else if (line.startsWith("# branch.ab ")) {
-				const match = line.match(/\+(\d+)\s+-(\d+)/);
-				if (match) {
-					status.ahead = Number(match[1] ?? 0);
-					status.behind = Number(match[2] ?? 0);
-				}
-			} else if (line.startsWith("# stash ")) {
-				const count = Number(line.slice("# stash ".length).trim());
-				if (Number.isInteger(count) && count >= 0) status.stashed = count;
+	const len = stdoutText.length;
+	let start = 0;
+	while (start < len) {
+		const nl = stdoutText.indexOf("\n", start);
+		const rawEnd = nl === -1 ? len : nl;
+		const end =
+			rawEnd > start && stdoutText.charCodeAt(rawEnd - 1) === 13 /* '\r' */ ? rawEnd - 1 : rawEnd;
+		if (end > start) {
+			if (stdoutText.charCodeAt(start) === 35 /* '#' */) {
+				parsePorcelainHeader(stdoutText.slice(start, end), status, meta);
+			} else {
+				parsePorcelainEntryAt(stdoutText, start, end, status);
 			}
-			continue;
 		}
-
-		if (line.startsWith("? ")) {
-			status.untracked += 1;
-			continue;
-		}
-		if (line.startsWith("u ")) {
-			status.conflicted += 1;
-			continue;
-		}
-		if (!(line.startsWith("1 ") || line.startsWith("2 "))) continue;
-
-		const xy = line.split(" ")[1] ?? "..";
-		const x = xy[0] ?? ".";
-		const y = xy[1] ?? ".";
-
-		if (x === "R") status.renamed += 1;
-		else if (x === "D") status.deleted += 1;
-		else if (x === "T") status.typechanged += 1;
-		else if (x !== "." && x !== " ") status.staged += 1;
-
-		if (y === "M") status.modified += 1;
-		else if (y === "D") status.deleted += 1;
-		else if (y === "T") status.typechanged += 1;
+		if (nl === -1) break;
+		start = nl + 1;
 	}
 
 	// Only populate commit info when we actually saw branch headers.
-	if (sawBranchHead) {
-		status.commit = { oid, detached, tag: null };
+	if (meta.sawBranchHead) {
+		status.commit = { oid: meta.oid, detached: meta.detached, tag: null };
 	}
 
 	return status;
@@ -181,65 +234,100 @@ export function parseGitNumstat(stdoutText: string): GitMetricsInfo {
 	return { added, deleted };
 }
 
-function readOptionalText(path: string | undefined): string | undefined {
-	if (!path) return undefined;
+function isAbortError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const err = error as { name?: unknown; code?: unknown };
+	return err.name === "AbortError" || err.code === "ABORT_ERR";
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+	if (signal?.reason instanceof Error) return signal.reason;
+	const error = new Error("The operation was aborted");
+	error.name = "AbortError";
+	(error as Error & { code?: string }).code = "ABORT_ERR";
+	return error;
+}
+
+async function pathExists(path: string): Promise<boolean> {
 	try {
-		return readFileSync(path, "utf8").trim();
+		await access(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function readOptionalText(
+	path: string | undefined,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	if (!path || signal?.aborted) return undefined;
+	try {
+		const fileStat = await stat(path);
+		if (!fileStat.isFile() || fileStat.size > MAX_STATE_FILE_BYTES) return undefined;
+		return (await readFile(path, { encoding: "utf8", signal })).trim();
 	} catch {
 		return undefined;
 	}
 }
 
-/** Pure git operation-state detector (Starship order). */
-function detectGitState(paths: GitStatePaths): string | undefined {
-	if (paths.rebaseMerge || paths.rebaseApply) {
-		const msgnum = readOptionalText(paths.rebaseMsgnum);
-		const end = readOptionalText(paths.rebaseEnd);
-		return /^\d+$/.test(msgnum ?? "") && /^\d+$/.test(end ?? "")
-			? `REBASING ${msgnum}/${end}`
-			: "REBASING";
-	}
-	if (paths.mergeHead) return "MERGING";
-	if (paths.cherryPickHead) return "CHERRY-PICKING";
-	if (paths.revertHead) return "REVERTING";
-	if (paths.bisectLog) return "BISECTING";
-	return undefined;
+async function readRebaseLabel(
+	gitDir: string,
+	isMerge: boolean,
+	signal?: AbortSignal,
+): Promise<string> {
+	const rebaseDir = join(gitDir, isMerge ? "rebase-merge" : "rebase-apply");
+	const [msgnum, end] = await Promise.all([
+		readOptionalText(join(rebaseDir, isMerge ? "msgnum" : "next"), signal),
+		readOptionalText(join(rebaseDir, isMerge ? "end" : "last"), signal),
+	]);
+	return msgnum && end && /^\d+$/.test(msgnum) && /^\d+$/.test(end)
+		? `REBASING ${msgnum}/${end}`
+		: "REBASING";
 }
 
-/** Operation state from the (per-worktree) git dir using plain `existsSync` checks. */
-function readGitOperationState(gitDir: string): string | undefined {
-	const at = (name: string) => existsSync(join(gitDir, name));
-	const rebaseMerge = at("rebase-merge");
-	const rebaseApply = !rebaseMerge && at("rebase-apply");
-	const rebaseDir = rebaseMerge
-		? join(gitDir, "rebase-merge")
-		: rebaseApply
-			? join(gitDir, "rebase-apply")
-			: undefined;
-	return detectGitState({
-		rebaseMerge,
-		rebaseApply,
-		mergeHead: at("MERGE_HEAD"),
-		cherryPickHead: at("CHERRY_PICK_HEAD"),
-		revertHead: at("REVERT_HEAD"),
-		bisectLog: at("BISECT_LOG"),
-		rebaseMsgnum: rebaseDir ? join(rebaseDir, rebaseMerge ? "msgnum" : "next") : undefined,
-		rebaseEnd: rebaseDir ? join(rebaseDir, rebaseMerge ? "end" : "last") : undefined,
-	});
+/** Operation state from the (per-worktree) git dir using non-blocking `fs/promises` checks. */
+async function readGitOperationState(
+	gitDir: string,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	if (signal?.aborted) return undefined;
+	const [rebaseMerge, rebaseApply, mergeHead, cherryPickHead, revertHead, bisectLog] =
+		await Promise.all([
+			pathExists(join(gitDir, "rebase-merge")),
+			pathExists(join(gitDir, "rebase-apply")),
+			pathExists(join(gitDir, "MERGE_HEAD")),
+			pathExists(join(gitDir, "CHERRY_PICK_HEAD")),
+			pathExists(join(gitDir, "REVERT_HEAD")),
+			pathExists(join(gitDir, "BISECT_LOG")),
+		]);
+	if (signal?.aborted) return undefined;
+	if (rebaseMerge || rebaseApply) return readRebaseLabel(gitDir, rebaseMerge, signal);
+	if (mergeHead) return "MERGING";
+	if (cherryPickHead) return "CHERRY-PICKING";
+	if (revertHead) return "REVERTING";
+	if (bisectLog) return "BISECTING";
+	return undefined;
 }
 
 type GitRunError = Error & { code?: unknown; stderr?: unknown };
 
-function runGit(cwd: string, args: readonly string[]): Promise<string> {
+function runGit(
+	cwd: string | undefined,
+	args: readonly string[],
+	signal?: AbortSignal,
+): Promise<string> {
+	if (signal?.aborted) return Promise.reject(createAbortError(signal));
 	return new Promise((resolvePromise, reject) => {
 		execFile(
 			"git",
 			[...GIT_BASE_ARGS, ...args],
 			{
-				cwd,
+				...(cwd !== undefined ? { cwd } : {}),
 				timeout: GIT_COMMAND_TIMEOUT_MS,
 				maxBuffer: GIT_MAX_BUFFER,
 				windowsHide: true,
+				signal,
 				env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
 			},
 			(error, stdout, stderr) => {
@@ -259,39 +347,69 @@ function isNotARepoError(error: unknown): boolean {
 	// Missing git binary: nothing to show, same as outside a repository.
 	if (err?.code === "ENOENT") return true;
 	const message = `${err?.message ?? String(error)}\n${String(err?.stderr ?? "")}`;
-	return /not a git repository|outside repository|not a git repo/i.test(message);
+	return /not a git repository|outside repository|not a git repo|must be run in a work tree/i.test(
+		message,
+	);
 }
 
 /**
- * Cheap hint (stat calls only) for whether `cwd` is inside a git work tree: a
- * `.git` entry in it or an ancestor, or `GIT_DIR` set. It never decides the
- * result, only whether probes may start before `rev-parse` confirms the repo.
+ * Cheap lexical hint for whether `cwd` is inside a git work tree: a `.git`
+ * entry in it or an ancestor, or `GIT_DIR` set. Never resolves symlinks and
+ * never decides the result, only whether probes may start alongside `rev-parse`.
  */
-function looksLikeGitWorkTree(cwd: string): boolean {
+async function looksLikeGitWorkTree(cwd: string, signal?: AbortSignal): Promise<boolean> {
 	if (process.env.GIT_DIR) return true;
 	let dir = resolve(cwd);
-	for (;;) {
-		if (existsSync(join(dir, ".git"))) return true;
+	for (let depth = 0; depth < MAX_WORKTREE_WALK_DEPTH; depth++) {
+		if (signal?.aborted) return false;
+		if (await pathExists(join(dir, ".git"))) return true;
 		const parent = dirname(dir);
 		if (parent === dir) return false;
 		dir = parent;
 	}
+	return false;
 }
 
-let showStashSupport: Promise<boolean> | undefined;
+let cachedShowStashSupport: boolean | undefined;
+let showStashInFlight: Promise<boolean> | undefined;
 
-/** `--show-stash` emits `# stash N` in porcelain v2 from git 2.35 on. Checked once per process. */
-function supportsShowStash(cwd: string): Promise<boolean> {
-	showStashSupport ??= runGit(cwd, ["--version"]).then(
-		(out) => {
+/**
+ * `--show-stash` emits `# stash N` in porcelain v2 from git 2.35 on.
+ * Caches only successful version parses so transient failures retry on the next refresh.
+ */
+async function supportsShowStash(signal?: AbortSignal): Promise<boolean> {
+	if (cachedShowStashSupport !== undefined) return cachedShowStashSupport;
+	if (signal?.aborted) throw createAbortError(signal);
+	if (showStashInFlight) {
+		try {
+			return await showStashInFlight;
+		} catch (error) {
+			// If an earlier caller's probe was aborted while ours is still active, retry below.
+			if (signal?.aborted || !isAbortError(error)) throw error;
+		}
+	}
+
+	const probe = runGit(undefined, ["--version"], signal)
+		.then((out) => {
 			const match = out.match(/(\d+)\.(\d+)/);
-			const major = Number(match?.[1] ?? 0);
-			const minor = Number(match?.[2] ?? 0);
-			return major > 2 || (major === 2 && minor >= 35);
-		},
-		() => false,
-	);
-	return showStashSupport;
+			if (!match) return false;
+			const major = Number(match[1]);
+			const minor = Number(match[2]);
+			const supported = major > 2 || (major === 2 && minor >= 35);
+			cachedShowStashSupport = supported;
+			return supported;
+		})
+		.catch((error) => {
+			if (signal?.aborted || isAbortError(error)) throw error;
+			// Transient failure/timeout: fall back to `git stash list` this refresh, retry next time.
+			return false;
+		})
+		.finally(() => {
+			if (showStashInFlight === probe) showStashInFlight = undefined;
+		});
+
+	showStashInFlight = probe;
+	return probe;
 }
 
 /**
@@ -301,7 +419,7 @@ function supportsShowStash(cwd: string): Promise<boolean> {
 export type ReadGitStatusOptions = {
 	/** `git status --porcelain=2 --branch` (counts, ahead/behind, oid). */
 	readStatus?: boolean;
-	/** REBASING/MERGING/… label via one `rev-parse --git-dir` + file checks. */
+	/** REBASING/MERGING/… label via one `rev-parse --is-inside-work-tree --git-dir` + file checks. */
 	readState?: boolean;
 	/** `git describe --tags --exact-match HEAD` for the git_commit segment. */
 	readExactTag?: boolean;
@@ -309,65 +427,139 @@ export type ReadGitStatusOptions = {
 	readMetrics?: boolean;
 	/** Add `--ignore-submodules=all` to the metrics diff. */
 	ignoreSubmodules?: boolean;
+	/** Optional cancellation signal for superseding/teardown refreshes. */
+	signal?: AbortSignal;
 };
+
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+type StartedGitProbes = {
+	status: Promise<Settled<GitStatusSummary>> | undefined;
+	tag: Promise<string | null>;
+	metrics: Promise<GitMetricsInfo | null | undefined>;
+};
+
+async function runStatusProbe(cwd: string, signal?: AbortSignal): Promise<GitStatusSummary> {
+	const showStash = await supportsShowStash(signal);
+	const args = ["status", "--porcelain=2", "--branch"];
+	if (showStash) args.push("--show-stash");
+	const [statusOut, stashOut] = await Promise.all([
+		runGit(cwd, args, signal),
+		showStash
+			? Promise.resolve("")
+			: runGit(cwd, ["stash", "list"], signal).catch((error) => {
+					if (signal?.aborted || isAbortError(error)) throw error;
+					return "";
+				}),
+	]);
+	const stashCount = stashOut.split(/\r?\n/).filter((line) => line.trim()).length;
+	return parseGitStatusPorcelain(statusOut, stashCount);
+}
+
+function startGitProbes(
+	cwd: string,
+	options: ReadGitStatusOptions,
+	signal?: AbortSignal,
+): StartedGitProbes {
+	const numstatArgs = options.ignoreSubmodules
+		? ["diff", "HEAD", "--numstat", "--ignore-submodules=all"]
+		: ["diff", "HEAD", "--numstat"];
+	return {
+		// Settle eagerly so a failure that lands while we await rev-parse is never "unhandled".
+		status: options.readStatus
+			? runStatusProbe(cwd, signal).then(
+					(value): Settled<GitStatusSummary> => ({ ok: true, value }),
+					(error: unknown): Settled<GitStatusSummary> => ({ ok: false, error }),
+				)
+			: undefined,
+		tag: options.readExactTag
+			? runGit(cwd, ["describe", "--tags", "--exact-match", "HEAD"], signal).then(
+					(out) => out.trim() || null,
+					() => null,
+				)
+			: Promise.resolve(null),
+		metrics: options.readMetrics
+			? runGit(cwd, numstatArgs, signal).then(parseGitNumstat, () => null)
+			: Promise.resolve(undefined),
+	};
+}
+
+function classifyGitFailure(error: unknown, signal?: AbortSignal): GitReadResult {
+	if (signal?.aborted || isAbortError(error)) return { kind: "aborted" };
+	return isNotARepoError(error) ? { kind: "not_a_repo" } : { kind: "error" };
+}
+
+function parseRevParseOutput(
+	raw: string,
+): { kind: "work_tree"; gitDir: string } | { kind: "not_a_repo" } | { kind: "error" } {
+	const lines = raw.split(/\r?\n/);
+	const inside = lines[0]?.trim();
+	if (inside === "false") return { kind: "not_a_repo" };
+	const gitDir = lines[1]?.trim();
+	if (inside !== "true" || !gitDir) return { kind: "error" };
+	return { kind: "work_tree", gitDir };
+}
+
+function resolveGitDirFromSettled(
+	cwd: string,
+	settled: Settled<string>,
+	signal?: AbortSignal,
+): { ok: true; gitDir: string } | { ok: false; failure: GitReadResult } {
+	if (!settled.ok) return { ok: false, failure: classifyGitFailure(settled.error, signal) };
+	const parsed = parseRevParseOutput(settled.value);
+	if (parsed.kind !== "work_tree") return { ok: false, failure: { kind: parsed.kind } };
+	return { ok: true, gitDir: isAbsolute(parsed.gitDir) ? parsed.gitDir : resolve(cwd, parsed.gitDir) };
+}
+
+async function finalizeGitStatus(
+	status: GitStatusSummary,
+	gitDir: string,
+	tagPromise: Promise<string | null>,
+	metricsPromise: Promise<GitMetricsInfo | null | undefined>,
+	options: ReadGitStatusOptions,
+	signal?: AbortSignal,
+): Promise<GitReadResult> {
+	const [tag, metrics] = await Promise.all([tagPromise, metricsPromise]);
+	if (signal?.aborted) return { kind: "aborted" };
+	if (status.commit) status.commit = { ...status.commit, tag };
+	if (options.readMetrics) status.metrics = metrics ?? null;
+	if (options.readState) {
+		status.gitStateLabel = await readGitOperationState(gitDir, signal);
+		if (signal?.aborted) return { kind: "aborted" };
+	}
+	return { kind: "ok", status };
+}
 
 export async function readGitStatus(
 	cwd: string,
 	options: ReadGitStatusOptions = {},
 ): Promise<GitReadResult> {
-	const { readStatus = false, readState = false, readExactTag = false, readMetrics = false } =
-		options;
-	const numstatArgs = ["diff", "HEAD", "--numstat"];
-	if (options.ignoreSubmodules) numstatArgs.push("--ignore-submodules=all");
+	const signal = options.signal;
+	if (signal?.aborted) return { kind: "aborted" };
 
-	type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
-	const startProbes = () => ({
-		// Settle eagerly so a failure that lands while we await rev-parse is never "unhandled".
-		status: readStatus
-			? supportsShowStash(cwd)
-					.then(async (showStash) => {
-						const args = ["status", "--porcelain=2", "--branch"];
-						if (showStash) args.push("--show-stash");
-						const [statusOut, stashOut] = await Promise.all([
-							runGit(cwd, args),
-							showStash ? Promise.resolve("") : runGit(cwd, ["stash", "list"]).catch(() => ""),
-						]);
-						const stashCount = stashOut.split(/\r?\n/).filter((line) => line.trim()).length;
-						return parseGitStatusPorcelain(statusOut, stashCount);
-					})
-					.then(
-						(value): Settled<GitStatusSummary> => ({ ok: true, value }),
-						(error: unknown): Settled<GitStatusSummary> => ({ ok: false, error }),
-					)
-			: undefined,
-		tag: readExactTag
-			? runGit(cwd, ["describe", "--tags", "--exact-match", "HEAD"]).then(
-					(out) => out.trim() || null,
-					() => null,
-				)
-			: Promise.resolve(null),
-		metrics: readMetrics
-			? runGit(cwd, numstatArgs).then(parseGitNumstat, () => null)
-			: Promise.resolve(undefined),
-	});
-
-	// rev-parse is the "is this a repo" check. Inside a likely work tree the other
-	// probes start alongside it (one round-trip per refresh); elsewhere they wait
-	// for it, so a refresh outside any repo spawns one failing git, not up to four.
-	const gitDirPromise = runGit(cwd, ["rev-parse", "--git-dir"]);
-	let probes = looksLikeGitWorkTree(cwd) ? startProbes() : undefined;
-
-	let gitDir: string;
-	try {
-		const out = (await gitDirPromise).trim();
-		if (!out) throw new Error("empty git dir");
-		gitDir = isAbsolute(out) ? out : resolve(cwd, out);
-	} catch (error) {
-		// Let the other probes settle quietly before returning.
-		if (probes) await Promise.allSettled([probes.status, probes.tag, probes.metrics]);
-		return isNotARepoError(error) ? { kind: "not_a_repo" } : { kind: "error" };
+	// rev-parse is the "is this a repo" check. Attach settlement eagerly BEFORE awaiting
+	// async `looksLikeGitWorkTree` so an early rejection can never become unhandled.
+	const gitDirPromise: Promise<Settled<string>> = runGit(
+		cwd,
+		["rev-parse", "--is-inside-work-tree", "--git-dir"],
+		signal,
+	).then(
+		(value): Settled<string> => ({ ok: true, value }),
+		(error: unknown): Settled<string> => ({ ok: false, error }),
+	);
+	const likelyWorkTree = await looksLikeGitWorkTree(cwd, signal);
+	if (signal?.aborted) {
+		await gitDirPromise;
+		return { kind: "aborted" };
 	}
-	probes ??= startProbes();
+	let probes = likelyWorkTree ? startGitProbes(cwd, options, signal) : undefined;
+
+	const gitDirResolved = resolveGitDirFromSettled(cwd, await gitDirPromise, signal);
+	if (!gitDirResolved.ok) {
+		if (probes) await Promise.allSettled([probes.status, probes.tag, probes.metrics]);
+		return gitDirResolved.failure;
+	}
+	probes ??= startGitProbes(cwd, options, signal);
 	const { status: statusPromise, tag: tagPromise, metrics: metricsPromise } = probes;
 
 	let status = emptyGitStatus();
@@ -375,14 +567,17 @@ export async function readGitStatus(
 		const settled = await statusPromise;
 		if (!settled.ok) {
 			await Promise.allSettled([tagPromise, metricsPromise]);
-			return isNotARepoError(settled.error) ? { kind: "not_a_repo" } : { kind: "error" };
+			return classifyGitFailure(settled.error, signal);
 		}
 		status = settled.value;
 	}
 
-	const [tag, metrics] = await Promise.all([tagPromise, metricsPromise]);
-	if (status.commit) status.commit = { ...status.commit, tag };
-	if (readMetrics) status.metrics = metrics ?? null;
-	if (readState) status.gitStateLabel = readGitOperationState(gitDir);
-	return { kind: "ok", status };
+	return finalizeGitStatus(
+		status,
+		gitDirResolved.gitDir,
+		tagPromise,
+		metricsPromise,
+		options,
+		signal,
+	);
 }

@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import {
@@ -7,8 +8,12 @@ import {
 	type SettingItem,
 	SettingsList,
 	type SettingsListTheme,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 	truncateToWidth,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
+import { isInteractiveTui, normalizeWidth } from "../shared/tui-context";
 import {
 	type ColorSource,
 	type ColorSourcesConfig,
@@ -214,6 +219,9 @@ const directCommandSuggestions = [
 	"messages enable",
 	"messages disable",
 	"messages toggle",
+	"thinking-trail enable",
+	"thinking-trail disable",
+	"thinking-trail toggle",
 	"copy-friendly enable",
 	"copy-friendly disable",
 	"copy-friendly toggle",
@@ -249,23 +257,7 @@ function isFeatureSettingId(value: string): value is FeatureSettingId {
 }
 
 function isFooterSegmentSettingId(value: string): value is FooterSegmentSettingId {
-	return (
-		value === "cwd" ||
-		value === "gitBranch" ||
-		value === "gitStatus" ||
-		value === "gitCounts" ||
-		value === "sessionDuration" ||
-		value === "runtime" ||
-		value === "context" ||
-		value === "tokens" ||
-		value === "cost" ||
-		value === "username" ||
-		value === "time" ||
-		value === "os" ||
-		value === "packageVersion" ||
-		value === "gitCommit" ||
-		value === "gitMetrics"
-	);
+	return Object.hasOwn(footerSegmentSettingLabels, value);
 }
 
 function isFeatureState(value: string): value is FeatureState {
@@ -297,16 +289,41 @@ function branchLengthValues(maxLength: GitBranchMaxLength): string[] {
 		: [current, ...branchLengthPresetValues];
 }
 
-function isLayoutSettingId(value: string): value is LayoutSettingId {
-	return (
-		value === "contextStyle" ||
-		value === "separator" ||
-		value === "pathDisplay" ||
-		value === "pathDepth" ||
-		value === "branchLength" ||
-		value === "iconMode"
-	);
-}
+type LayoutSettingApplier = (newValue: string, deps: SettingsCommandDeps) => string | undefined;
+
+const layoutSettingAppliers: Record<LayoutSettingId, LayoutSettingApplier> = {
+	contextStyle(newValue, deps) {
+		if (!isContextStyle(newValue)) return undefined;
+		deps.setContextStyle(newValue);
+		return `Context style: ${newValue}`;
+	},
+	separator(newValue, deps) {
+		if (!isSeparatorStyle(newValue)) return undefined;
+		deps.setSeparator(newValue);
+		return `Separator: ${newValue}`;
+	},
+	pathDisplay(newValue, deps) {
+		if (!isPathDisplayMode(newValue)) return undefined;
+		deps.setPathDisplay({ mode: newValue });
+		return `Path display: ${newValue}`;
+	},
+	pathDepth(newValue, deps) {
+		if (!isPathDepthValue(newValue)) return undefined;
+		deps.setPathDisplay({ depth: Number(newValue) });
+		return `Path depth: ${newValue}`;
+	},
+	branchLength(newValue, deps) {
+		const maxLength = parseGitBranchLengthValue(newValue);
+		if (maxLength === undefined) return undefined;
+		deps.setGitBranch({ maxLength });
+		return `Branch length: ${newValue}`;
+	},
+	iconMode(newValue, deps) {
+		if (!isIconMode(newValue)) return undefined;
+		deps.setIconMode(newValue);
+		return `Icon mode: ${newValue}`;
+	},
+};
 
 function editorMessageValue(config: PolishedTuiConfig): ColorSource | "mixed" {
 	return config.colorSources.editor === config.colorSources.userMessages
@@ -344,7 +361,7 @@ function footerSegmentPatch(
 }
 
 export function usageText(): string {
-	return 'Usage: /zentui [editor|statusline|messages|copy-friendly|pulse] [enable|disable|toggle] or /zentui format "<template>"';
+	return 'Usage: /zentui [editor|statusline|messages|thinking-trail|copy-friendly|pulse] [enable|disable|toggle] or /zentui format "<template>"';
 }
 
 function featureNotification(
@@ -579,6 +596,11 @@ function previousSection(section: SettingsSection): SettingsSection {
 	);
 }
 
+const SETTINGS_HEADER_ROWS = 3;
+const SETTINGS_FOOTER_ROWS = 1;
+const SECTION_TAB_PREFIX = "  ";
+const SECTION_TAB_SEPARATOR = " / ";
+
 function formatSectionTabs(
 	activeSection: SettingsSection,
 	theme: ExtensionContext["ui"]["theme"],
@@ -587,22 +609,225 @@ function formatSectionTabs(
 		const label = sectionLabels[section];
 		return section === activeSection ? theme.bold(label) : safeThemeFg(theme, "muted", label);
 	});
-	return `  ${rendered.join(safeThemeFg(theme, "muted", " / "))}`;
+	return `${SECTION_TAB_PREFIX}${rendered.join(safeThemeFg(theme, "muted", SECTION_TAB_SEPARATOR))}`;
 }
 
-function withSectionFooter(lines: string[], theme: ExtensionContext["ui"]["theme"]): string[] {
+export function sectionTabAtColumn(x: number, width: number): SettingsSection | undefined {
+	const maxWidth = normalizeWidth(width);
+	if (!Number.isFinite(x) || x < 0 || x >= maxWidth) return undefined;
+	let col = visibleWidth(SECTION_TAB_PREFIX);
+	const sepWidth = visibleWidth(SECTION_TAB_SEPARATOR);
+	for (const section of settingsSections) {
+		const labelWidth = visibleWidth(sectionLabels[section]);
+		const visibleEnd = Math.min(col + labelWidth, maxWidth);
+		if (x >= col && x < visibleEnd) return section;
+		col += labelWidth + sepWidth;
+		if (col >= maxWidth) break;
+	}
+	return undefined;
+}
+
+const SETTINGS_HINT_FULL =
+	/^(\s*(?:Type to search\s*·\s*)?)(.+?)\s+to change\s*·\s*(.*?)\s+to (?:cancel|close)\s*$/i;
+const SETTINGS_HINT_TRUNCATED =
+	/^(\s*(?:Type to search\s*·\s*)?)(.+?)\s+to change(?:\s*·.*|\s*(?:\.{3}|…)|\s*)$/i;
+
+export function withSectionFooter(
+	lines: readonly string[],
+	theme: Pick<ExtensionContext["ui"]["theme"], "fg">,
+): string[] {
 	const next = [...lines];
 	for (let index = next.length - 1; index >= 0; index -= 1) {
-		if (next[index]?.includes("Enter/Space")) {
+		const plain = stripVTControlCharacters(next[index] ?? "");
+		if (plain.trim().length === 0) continue;
+		if (plain.includes("Tab/Shift+Tab")) break;
+		const full = SETTINGS_HINT_FULL.exec(plain);
+		if (full) {
+			const [, prefix, confirm, cancel] = full;
+			const cancelKey = cancel?.trim();
+			const tail = cancelKey ? ` · ${cancelKey} to close` : "";
 			next[index] = safeThemeFg(
 				theme,
 				"muted",
-				"  Enter/Space to change · Tab/Shift+Tab to switch sections · Esc to close",
+				`${prefix}${confirm} to change · Tab/Shift+Tab to switch sections${tail}`,
 			);
 			break;
 		}
+		const truncated = SETTINGS_HINT_TRUNCATED.exec(plain);
+		if (truncated) {
+			const [, prefix, confirm] = truncated;
+			next[index] = safeThemeFg(
+				theme,
+				"muted",
+				`${prefix}${confirm} to change · Tab/Shift+Tab to switch sections`,
+			);
+		}
+		break;
 	}
 	return next;
+}
+
+type ModalMouseCoords = {
+	col: number;
+	row: number;
+	safeWidth: number;
+	safeHeight: number;
+};
+
+type RenderRequester = { requestRender: () => void };
+
+function formatErrorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function resolveSettingsListTheme(
+	theme: ExtensionContext["ui"]["theme"],
+	override?: SettingsListTheme,
+): SettingsListTheme {
+	if (override) return override;
+	try {
+		return getSettingsListTheme();
+	} catch {
+		return {
+			label: (text, selected) => (selected ? safeThemeFg(theme, "accent", text) : text),
+			value: (text, selected) =>
+				selected ? safeThemeFg(theme, "accent", text) : safeThemeFg(theme, "muted", text),
+			description: (text) => safeThemeFg(theme, "dim", text),
+			cursor: safeThemeFg(theme, "accent", "→ "),
+			hint: (text) => safeThemeFg(theme, "dim", text),
+		};
+	}
+}
+
+function handleFormatCommand(
+	args: string,
+	ctx: ExtensionContext,
+	deps: SettingsCommandDeps,
+): boolean {
+	const formatCommand = parseFormatCommand(args);
+	if (!formatCommand) return false;
+	try {
+		deps.setFooterFormat(formatCommand.value ?? "");
+		deps.requestRender();
+		if (ctx.hasUI) {
+			const message =
+				formatCommand.value === undefined
+					? "Footer format cleared (using default layout)"
+					: `Footer format: ${formatCommand.value}`;
+			ctx.ui.notify(message, "info");
+		}
+	} catch (error) {
+		if (ctx.hasUI) ctx.ui.notify(`Could not update footer format: ${formatErrorMessage(error)}`, "error");
+	}
+	return true;
+}
+
+function handleDirectCommand(args: string, ctx: ExtensionContext, deps: SettingsCommandDeps): void {
+	const command = parseDirectCommand(args, deps.getConfig());
+	if (command.kind === "invalid" || command.kind === "removed") {
+		if (ctx.hasUI) {
+			ctx.ui.notify(command.kind === "removed" ? command.message : usageText(), "warning");
+		}
+		return;
+	}
+	try {
+		if (command.kind === "footerPulse") {
+			deps.setAnimations({ footerPulse: command.enabled });
+			deps.requestRender();
+			if (ctx.hasUI) {
+				ctx.ui.notify(`Footer pulse animation: ${featureValue(command.enabled)}`, "info");
+			}
+			return;
+		}
+		const result = deps.setUiFeatures({ [command.feature]: command.enabled }, ctx);
+		deps.requestRender();
+		if (ctx.hasUI) {
+			ctx.ui.notify(
+				featureNotification(command.feature, featureValue(command.enabled), result),
+				"info",
+			);
+		}
+	} catch (error) {
+		if (ctx.hasUI) {
+			ctx.ui.notify(`Could not update Zentui settings: ${formatErrorMessage(error)}`, "error");
+		}
+	}
+}
+
+function normalizeModalMouseCoords(event: TuiMouseEvent): ModalMouseCoords | undefined {
+	if (
+		!Number.isFinite(event.x) ||
+		!Number.isFinite(event.y) ||
+		!Number.isFinite(event.width) ||
+		!Number.isFinite(event.height)
+	) {
+		return undefined;
+	}
+	const safeWidth = normalizeWidth(event.width);
+	const safeHeight = normalizeWidth(event.height);
+	if (safeWidth <= 0 || safeHeight <= 0) return undefined;
+	const col = Math.floor(event.x);
+	const row = Math.floor(event.y);
+	if (col < 0 || col >= safeWidth || row < 0 || row >= safeHeight) return undefined;
+	return { col, row, safeWidth, safeHeight };
+}
+
+function isTabActivateEvent(event: TuiMouseEvent, row: number): boolean {
+	return row === 1 && event.button === "left" && (event.type === "press" || event.type === "click");
+}
+
+function shouldRequestMouseRender(
+	result: TuiMouseEventResult | undefined,
+	defaultRender: boolean,
+): boolean {
+	return Boolean(result && (result.handled || result.focus || result.capture)) && (result?.render ?? defaultRender);
+}
+
+function forwardWheelToList(
+	settingsList: SettingsList,
+	tui: RenderRequester,
+	event: TuiMouseEvent,
+	coords: ModalMouseCoords,
+	listHeight: number,
+): TuiMouseEventResult {
+	const rawDelta = event.wheelDelta;
+	if (typeof rawDelta !== "number" || !Number.isFinite(rawDelta) || rawDelta === 0) {
+		return { handled: true, render: false };
+	}
+	const result = settingsList.handleMouse?.({
+		...event,
+		x: coords.col,
+		y: Math.max(0, coords.row - SETTINGS_HEADER_ROWS),
+		width: coords.safeWidth,
+		height: listHeight,
+	});
+	if (shouldRequestMouseRender(result, true)) {
+		tui.requestRender();
+	}
+	return result ?? { handled: true, render: false };
+}
+
+function forwardPointerToList(
+	settingsList: SettingsList,
+	tui: RenderRequester,
+	event: TuiMouseEvent,
+	coords: ModalMouseCoords,
+	listHeight: number,
+): TuiMouseEventResult | undefined {
+	const listY = coords.row - SETTINGS_HEADER_ROWS;
+	if (listY < 0 || listY >= listHeight) return undefined;
+	const result = settingsList.handleMouse?.({
+		...event,
+		x: coords.col,
+		y: listY,
+		width: coords.safeWidth,
+		height: listHeight,
+	});
+	const defaultRender = event.type === "press" || event.type === "click" || event.type === "drag";
+	if (shouldRequestMouseRender(result, defaultRender)) {
+		tui.requestRender();
+	}
+	return result;
 }
 
 export function registerZentuiSettingsCommand(pi: ExtensionAPI, deps: SettingsCommandDeps): void {
@@ -612,63 +837,26 @@ export function registerZentuiSettingsCommand(pi: ExtensionAPI, deps: SettingsCo
 		handler: async (_args, ctx) => {
 			const args = typeof _args === "string" ? _args : "";
 
-			const formatCommand = parseFormatCommand(args);
-			if (formatCommand) {
-				try {
-					deps.setFooterFormat(formatCommand.value ?? "");
-					deps.requestRender();
-					if (ctx.hasUI) {
-						if (formatCommand.value === undefined) {
-							ctx.ui.notify("Footer format cleared (using default layout)", "info");
-						} else {
-							ctx.ui.notify(`Footer format: ${formatCommand.value}`, "info");
-						}
-					}
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					if (ctx.hasUI) ctx.ui.notify(`Could not update footer format: ${message}`, "error");
-				}
-				return;
-			}
-
+			if (handleFormatCommand(args, ctx, deps)) return;
 			if (args.trim()) {
-				const command = parseDirectCommand(args, deps.getConfig());
-				if (command.kind === "invalid" || command.kind === "removed") {
-					if (ctx.hasUI) {
-						ctx.ui.notify(command.kind === "removed" ? command.message : usageText(), "warning");
-					}
-					return;
-				}
-				try {
-					if (command.kind === "footerPulse") {
-						deps.setAnimations({ footerPulse: command.enabled });
-						deps.requestRender();
-						if (ctx.hasUI) {
-							ctx.ui.notify(`Footer pulse animation: ${featureValue(command.enabled)}`, "info");
-						}
-						return;
-					}
-					const result = deps.setUiFeatures({ [command.feature]: command.enabled }, ctx);
-					deps.requestRender();
-					if (ctx.hasUI) {
-						ctx.ui.notify(
-							featureNotification(command.feature, featureValue(command.enabled), result),
-							"info",
-						);
-					}
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					if (ctx.hasUI) ctx.ui.notify(`Could not update Zentui settings: ${message}`, "error");
-				}
+				handleDirectCommand(args, ctx, deps);
 				return;
 			}
-
-			const mode = (ctx as typeof ctx & { mode?: string }).mode;
-			if (!ctx.hasUI || (mode !== undefined && mode !== "tui")) return;
+			if (!isInteractiveTui(ctx)) return;
 
 			await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-				const settingsListTheme = deps.settingsListTheme ?? getSettingsListTheme();
+				const settingsListTheme = resolveSettingsListTheme(theme, deps.settingsListTheme);
 				let activeSection: SettingsSection = "coloring";
+				let lastListHeight = 0;
+				let settingsList: SettingsList;
+
+				const applyAndNotify = (id: string, newValue: string, message: string) => {
+					settingsList.updateValue(id, newValue);
+					deps.requestRender();
+					ctx.ui.notify(message, "info");
+					tui.requestRender();
+				};
+
 				const applyFeatureChange = (id: FeatureSettingId, newValue: FeatureState) => {
 					const result = deps.setUiFeatures(featurePatch(id, newValue), ctx);
 					// Displayed thinking is cached inside Pi's Markdown components. Zentui may hold
@@ -678,189 +866,132 @@ export function registerZentuiSettingsCommand(pi: ExtensionAPI, deps: SettingsCo
 					ctx.ui.notify(featureNotification(id, newValue, result), "info");
 					tui.requestRender();
 				};
-				let settingsList: SettingsList;
+
+				const applyFeatureSetting = (id: FeatureSettingId, newValue: FeatureState) => {
+					if (id === "editor") {
+						done(undefined);
+						// Changing the editor component while ctx.ui.custom() is active clears the
+						// custom component without resolving it, leaving Pi's input loop stuck.
+						// Close the settings UI first, then apply the editor swap on the next tick.
+						deps.sessionLifecycle.defer(() => {
+							try {
+								applyFeatureChange(id, newValue);
+							} catch (error) {
+								ctx.ui.notify(`Could not update Zentui settings: ${formatErrorMessage(error)}`, "error");
+							}
+						});
+						return;
+					}
+					applyFeatureChange(id, newValue);
+					settingsList.updateValue(id, newValue);
+				};
+
+				const applyLayoutSetting = (id: string, newValue: string): boolean => {
+					if (!Object.hasOwn(layoutSettingAppliers, id)) return false;
+					const message = layoutSettingAppliers[id as LayoutSettingId](newValue, deps);
+					if (message !== undefined) applyAndNotify(id, newValue, message);
+					return true;
+				};
+
+				const applyNonLayoutSetting = (id: string, newValue: string): boolean => {
+					const footerSegmentSetting = footerSegmentSettingFromId(id);
+					if (footerSegmentSetting && isFeatureState(newValue)) {
+						deps.setFooterSegments(footerSegmentPatch(footerSegmentSetting, newValue));
+						applyAndNotify(id, newValue, `${footerSegmentSettingLabels[footerSegmentSetting]}: ${newValue}`);
+						return true;
+					}
+					if (id === FOOTER_PULSE_SETTING_ID && isFeatureState(newValue)) {
+						deps.setAnimations({ footerPulse: newValue === "enabled" });
+						applyAndNotify(id, newValue, `Footer pulse animation: ${newValue}`);
+						return true;
+					}
+					return false;
+				};
+
+				const applyThirdPartyStatusSetting = (id: string, newValue: string): void => {
+					const setting = thirdPartyStatusSettingFromId(id);
+					if (!setting) return;
+					if (setting.kind === "placement" && isExtensionStatusPlacement(newValue)) {
+						deps.setExtensionStatusPlacement(setting.key, newValue);
+						applyAndNotify(id, newValue, `Third-party status ${setting.key} placement: ${newValue}`);
+						return;
+					}
+					if (setting.kind === "colorMode" && isExtensionStatusColorMode(newValue)) {
+						deps.setExtensionStatusColorMode(setting.key, newValue);
+						applyAndNotify(id, newValue, `Third-party status ${setting.key} color: ${newValue}`);
+					}
+				};
+
+				const handleSettingChange = (id: string, newValue: string) => {
+					try {
+						if (isColorSettingId(id) && isColorSource(newValue)) {
+							deps.setColorSources(patchForSetting(id, newValue));
+							applyAndNotify(id, newValue, `${colorSettingLabels[id]}: ${newValue}`);
+							return;
+						}
+						if (isFeatureSettingId(id) && isFeatureState(newValue)) {
+							applyFeatureSetting(id, newValue);
+							return;
+						}
+						if (applyLayoutSetting(id, newValue) || applyNonLayoutSetting(id, newValue)) return;
+						applyThirdPartyStatusSetting(id, newValue);
+					} catch (error) {
+						settingsList = makeSettingsList();
+						lastListHeight = 0;
+						tui.requestRender();
+						ctx.ui.notify(`Could not update Zentui settings: ${formatErrorMessage(error)}`, "error");
+					}
+				};
+
 				const makeSettingsList = () =>
 					new SettingsList(
 						buildItems(activeSection, deps.getConfig(), deps.getActiveExtensionStatuses()),
 						8,
 						settingsListTheme,
-						(id, newValue) => {
-							try {
-								if (isColorSettingId(id) && isColorSource(newValue)) {
-									deps.setColorSources(patchForSetting(id, newValue));
-									settingsList.updateValue(id, newValue);
-									deps.requestRender();
-									ctx.ui.notify(`${colorSettingLabels[id]}: ${newValue}`, "info");
-									tui.requestRender();
-									return;
-								}
-
-								if (isFeatureSettingId(id) && isFeatureState(newValue)) {
-									if (id === "editor") {
-										done(undefined);
-										// Changing the editor component while ctx.ui.custom() is active clears the
-										// custom component without resolving it, leaving Pi's input loop stuck.
-										// Close the settings UI first, then apply the editor swap on the next tick.
-										const applyEditorChange = () => {
-											try {
-												applyFeatureChange(id, newValue);
-											} catch (error) {
-												const message = error instanceof Error ? error.message : String(error);
-												ctx.ui.notify(`Could not update Zentui settings: ${message}`, "error");
-											}
-										};
-										deps.sessionLifecycle.defer(applyEditorChange);
-										return;
-									}
-
-									applyFeatureChange(id, newValue);
-									settingsList.updateValue(id, newValue);
-									return;
-								}
-
-								if (isLayoutSettingId(id)) {
-									if (id === "contextStyle" && isContextStyle(newValue)) {
-										deps.setContextStyle(newValue);
-										settingsList.updateValue(id, newValue);
-										deps.requestRender();
-										ctx.ui.notify(`Context style: ${newValue}`, "info");
-										tui.requestRender();
-										return;
-									}
-
-									if (id === "separator" && isSeparatorStyle(newValue)) {
-										deps.setSeparator(newValue);
-										settingsList.updateValue(id, newValue);
-										deps.requestRender();
-										ctx.ui.notify(`Separator: ${newValue}`, "info");
-										tui.requestRender();
-										return;
-									}
-
-									if (id === "pathDisplay" && isPathDisplayMode(newValue)) {
-										deps.setPathDisplay({ mode: newValue });
-										settingsList.updateValue(id, newValue);
-										deps.requestRender();
-										ctx.ui.notify(`Path display: ${newValue}`, "info");
-										tui.requestRender();
-										return;
-									}
-
-									if (id === "pathDepth" && isPathDepthValue(newValue)) {
-										deps.setPathDisplay({ depth: Number(newValue) });
-										settingsList.updateValue(id, newValue);
-										deps.requestRender();
-										ctx.ui.notify(`Path depth: ${newValue}`, "info");
-										tui.requestRender();
-										return;
-									}
-
-									if (id === "branchLength") {
-										const maxLength = parseGitBranchLengthValue(newValue);
-										if (maxLength === undefined) return;
-										deps.setGitBranch({ maxLength });
-										settingsList.updateValue(id, newValue);
-										deps.requestRender();
-										ctx.ui.notify(`Branch length: ${newValue}`, "info");
-										tui.requestRender();
-										return;
-									}
-
-									if (id === "iconMode" && isIconMode(newValue)) {
-										deps.setIconMode(newValue);
-										settingsList.updateValue(id, newValue);
-										deps.requestRender();
-										ctx.ui.notify(`Icon mode: ${newValue}`, "info");
-										tui.requestRender();
-									}
-									return;
-								}
-
-								const footerSegmentSetting = footerSegmentSettingFromId(id);
-								if (footerSegmentSetting && isFeatureState(newValue)) {
-									deps.setFooterSegments(footerSegmentPatch(footerSegmentSetting, newValue));
-									settingsList.updateValue(id, newValue);
-									deps.requestRender();
-									ctx.ui.notify(
-										`${footerSegmentSettingLabels[footerSegmentSetting]}: ${newValue}`,
-										"info",
-									);
-									tui.requestRender();
-									return;
-								}
-
-								if (id === FOOTER_PULSE_SETTING_ID && isFeatureState(newValue)) {
-									deps.setAnimations({ footerPulse: newValue === "enabled" });
-									settingsList.updateValue(id, newValue);
-									deps.requestRender();
-									ctx.ui.notify(`Footer pulse animation: ${newValue}`, "info");
-									tui.requestRender();
-									return;
-								}
-
-								const thirdPartyStatusSetting = thirdPartyStatusSettingFromId(id);
-								if (
-									thirdPartyStatusSetting?.kind === "placement" &&
-									isExtensionStatusPlacement(newValue)
-								) {
-									deps.setExtensionStatusPlacement(thirdPartyStatusSetting.key, newValue);
-									settingsList.updateValue(id, newValue);
-									deps.requestRender();
-									ctx.ui.notify(
-										`Third-party status ${thirdPartyStatusSetting.key} placement: ${newValue}`,
-										"info",
-									);
-									tui.requestRender();
-									return;
-								}
-
-								if (
-									thirdPartyStatusSetting?.kind === "colorMode" &&
-									isExtensionStatusColorMode(newValue)
-								) {
-									deps.setExtensionStatusColorMode(thirdPartyStatusSetting.key, newValue);
-									settingsList.updateValue(id, newValue);
-									deps.requestRender();
-									ctx.ui.notify(
-										`Third-party status ${thirdPartyStatusSetting.key} color: ${newValue}`,
-										"info",
-									);
-									tui.requestRender();
-								}
-							} catch (error) {
-								settingsList = makeSettingsList();
-								tui.requestRender();
-								const message = error instanceof Error ? error.message : String(error);
-								ctx.ui.notify(`Could not update Zentui settings: ${message}`, "error");
-							}
-						},
+						handleSettingChange,
 						() => done(undefined),
 					);
 				settingsList = makeSettingsList();
-				const switchSection = (direction: "forward" | "backward") => {
-					activeSection =
-						direction === "forward" ? nextSection(activeSection) : previousSection(activeSection);
+
+				const selectSection = (section: SettingsSection): boolean => {
+					if (section === activeSection) return false;
+					activeSection = section;
 					settingsList = makeSettingsList();
+					lastListHeight = 0;
 					tui.requestRender();
+					return true;
+				};
+				const switchSection = (direction: "forward" | "backward") => {
+					selectSection(
+						direction === "forward" ? nextSection(activeSection) : previousSection(activeSection),
+					);
 				};
 
 				return {
+					capturesViewportInput: true,
 					render(width: number) {
+						const safeWidth = normalizeWidth(width);
+						if (safeWidth <= 0) {
+							lastListHeight = 0;
+							return [];
+						}
 						const colorSource = deps.getConfig().colorSources.editor;
 						const border = renderChromeBorder(
 							theme,
 							colorSource,
 							EDITOR_BORDER_STYLE,
-							"─".repeat(Math.max(0, width)),
+							"─".repeat(safeWidth),
 						);
+						const listLines = withSectionFooter(settingsList.render(safeWidth), theme).map((line) =>
+							truncateToWidth(line, safeWidth, ""),
+						);
+						lastListHeight = listLines.length;
 						return [
-							truncateToWidth(border, width, ""),
-							truncateToWidth(formatSectionTabs(activeSection, theme), width, ""),
-							truncateToWidth(border, width, ""),
-							...withSectionFooter(settingsList.render(width), theme).map((line) =>
-								truncateToWidth(line, width, ""),
-							),
-							truncateToWidth(border, width, ""),
+							truncateToWidth(border, safeWidth, ""),
+							truncateToWidth(formatSectionTabs(activeSection, theme), safeWidth, ""),
+							truncateToWidth(border, safeWidth, ""),
+							...listLines,
+							truncateToWidth(border, safeWidth, ""),
 						];
 					},
 					invalidate() {
@@ -876,6 +1007,33 @@ export function registerZentuiSettingsCommand(pi: ExtensionAPI, deps: SettingsCo
 							return;
 						}
 						settingsList.handleInput(data);
+					},
+					handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+						const coords = normalizeModalMouseCoords(event);
+						if (!coords) return undefined;
+
+						const listHeight =
+							lastListHeight > 0
+								? lastListHeight
+								: Math.max(0, coords.safeHeight - SETTINGS_HEADER_ROWS - SETTINGS_FOOTER_ROWS);
+
+						// Tab bar clicks/presses (row === 1): handle BOTH press (so AltScreenTUI captures click
+						// instead of text selection) and click (idempotent for direct tests or synthesized clicks).
+						if (isTabActivateEvent(event, coords.row)) {
+							const targetSection = sectionTabAtColumn(coords.col, coords.safeWidth);
+							if (!targetSection) return undefined;
+							const changed = selectSection(targetSection);
+							return { handled: true, focus: true, render: changed };
+						}
+
+						// Wheel scrolling anywhere inside the modal scrolls settingsList and prevents
+						// fullscreen transcript fallthrough.
+						if (event.type === "wheel") {
+							return forwardWheelToList(settingsList, tui, event, coords, listHeight);
+						}
+
+						// Forward pointer events strictly inside settingsList row bounds.
+						return forwardPointerToList(settingsList, tui, event, coords, listHeight);
 					},
 				};
 			});

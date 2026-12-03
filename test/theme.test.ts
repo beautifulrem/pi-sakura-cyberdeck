@@ -1,13 +1,23 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 const THEME_URL = new URL("../themes/sakura-macaron.json", import.meta.url);
 const SCHEMA_PATHS = ["schemas/theme.schema.json", "dist/modes/interactive/theme/theme-schema.json"];
+const hostRoot = process.env.PI_HOST_ROOT
+  ? pathToFileURL(`${process.env.PI_HOST_ROOT.replace(/[/\\]+$/, "")}/`)
+  : new URL("../.dev/node_modules/@earendil-works/pi-coding-agent/", import.meta.url);
 const SCHEMAS = [
-  { label: "installed Pi (.dev)", root: new URL("../.dev/node_modules/@earendil-works/pi-coding-agent/", import.meta.url) },
-  { label: "Pi 0.87.1 (/tmp/pi-compat-087)", root: new URL("file:///tmp/pi-compat-087/node_modules/@earendil-works/pi-coding-agent/") },
+  { label: process.env.PI_HOST_ROOT ? "configured Pi (PI_HOST_ROOT)" : "installed Pi (.dev)", root: hostRoot },
 ];
+const compatHostEnv = process.env.PI_COMPAT_HOST_ROOT?.trim();
+if (compatHostEnv) {
+  SCHEMAS.push({
+    label: "compat Pi (PI_COMPAT_HOST_ROOT)",
+    root: pathToFileURL(`${compatHostEnv.replace(/[/\\]+$/, "")}/`),
+  });
+}
 const PACK_BG = "#14111A";
 const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 
@@ -80,6 +90,11 @@ for (const { label, root } of SCHEMAS) {
 }
 
 test("theme defines the optional scrollbar/search colors and no unused vars", () => {
+  assert.equal(
+    "appearance" in theme,
+    false,
+    "omit top-level appearance so themes/sakura-macaron.json stays valid on Pi 0.87.1 (strict schema)",
+  );
   for (const key of ["scrollbarTrack", "scrollbarThumb", "searchMatchBg", "searchMatchText"]) {
     assert.ok(key in theme.colors, key);
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,16 +12,18 @@ import {
 	saveUiFeaturesPatch,
 } from "../extensions/zentui/config";
 
-function tempConfig(content?: unknown): string {
-	const path = join(mkdtempSync(join(tmpdir(), "zentui-core-config-")), "zentui.json");
+function tempConfig(t: { after: (fn: () => void) => void }, content?: unknown): string {
+	const dir = mkdtempSync(join(tmpdir(), "zentui-core-config-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "zentui.json");
 	if (content !== undefined) writeFileSync(path, JSON.stringify(content));
 	return path;
 }
 
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 
-test("disabling the editor in a fresh config keeps message styling on", () => {
-	for (const path of [tempConfig(), tempConfig({}), tempConfig({ features: {} })]) {
+test("disabling the editor in a fresh config keeps message styling on", (t) => {
+	for (const path of [tempConfig(t), tempConfig(t, {}), tempConfig(t, { features: {} })]) {
 		const saved = saveUiFeaturesPatch({ editor: false }, path);
 		assert.equal(saved.features.editor, false);
 		assert.equal(saved.features.messageStyle, true, "messageStyle is independent of the editor");
@@ -30,9 +32,9 @@ test("disabling the editor in a fresh config keeps message styling on", () => {
 	}
 });
 
-test("legacy configs without messageStyle keep their resolved look when saved", () => {
+test("legacy configs without messageStyle keep their resolved look when saved", (t) => {
 	// ≤1.1.6: editor off meant message styling off; an unrelated save must not change that.
-	const legacy = tempConfig({ features: { editor: false } });
+	const legacy = tempConfig(t, { features: { editor: false } });
 	assert.equal(loadConfig(legacy).features.messageStyle, false);
 	const saved = saveUiFeaturesPatch({ copyFriendly: true }, legacy);
 	assert.equal(saved.features.messageStyle, false);
@@ -42,21 +44,21 @@ test("legacy configs without messageStyle keep their resolved look when saved", 
 	assert.equal(saveUiFeaturesPatch({ editor: true }, legacy).features.messageStyle, false);
 
 	// An explicit messageStyle in the patch always wins.
-	const explicit = tempConfig({ features: { editor: false } });
+	const explicit = tempConfig(t, { features: { editor: false } });
 	assert.equal(saveUiFeaturesPatch({ messageStyle: true }, explicit).features.messageStyle, true);
-	const kept = tempConfig({ features: { messageStyle: false } });
+	const kept = tempConfig(t, { features: { messageStyle: false } });
 	assert.equal(saveUiFeaturesPatch({ editor: true }, kept).features.messageStyle, false);
 });
 
-test("saving one status placement keeps the built-in placements of the others", () => {
-	const fresh = tempConfig();
+test("saving one status placement keeps the built-in placements of the others", (t) => {
+	const fresh = tempConfig(t);
 	assert.equal(getExtensionStatusPlacement(loadConfig(fresh), "codex-goal"), "middle");
 	const placed = saveExtensionStatusPlacement("my-ext", "left", fresh);
 	assert.equal(getExtensionStatusPlacement(placed, "my-ext"), "left");
 	assert.equal(getExtensionStatusPlacement(placed, "codex-goal"), "middle", "codex-goal stays centered");
 	assert.equal(getExtensionStatusPlacement(placed, "xai-usage"), "right");
 
-	const colored = saveExtensionStatusColorMode("my-ext", "original", tempConfig());
+	const colored = saveExtensionStatusColorMode("my-ext", "original", tempConfig(t));
 	assert.equal(getExtensionStatusPlacement(colored, "codex-goal"), "middle");
 
 	// The user's own placement still wins over the built-in one.

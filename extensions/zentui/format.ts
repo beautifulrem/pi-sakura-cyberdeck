@@ -270,8 +270,8 @@ export function buildCostLabel(totals: UsageTotals): string {
 	return `$${totals.cost.toFixed(3)}`;
 }
 
-export function buildSessionDurationLabel(startEpoch: number): string {
-	const totalSeconds = Math.max(0, Math.floor((Date.now() - startEpoch) / 1000));
+export function buildSessionDurationLabel(startEpoch: number, now = Date.now()): string {
+	const totalSeconds = Math.max(0, Math.floor((now - startEpoch) / 1000));
 	const hours = Math.floor(totalSeconds / 3600);
 	const minutes = Math.floor((totalSeconds % 3600) / 60);
 	const seconds = totalSeconds % 60;
@@ -310,9 +310,9 @@ function formatContextPercentLabel(
 	percent: number | null | undefined,
 	contextWindow: number | undefined,
 ): string {
-	if (!contextWindow || contextWindow <= 0) return "--";
+	if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) return "--";
 	const percentLabel =
-		percent === null || percent === undefined
+		percent === null || percent === undefined || !Number.isFinite(percent)
 			? "?"
 			: `${Math.max(0, Math.min(999, Math.round(percent)))}%`;
 	return `${percentLabel}/${formatCount(contextWindow)}`;
@@ -336,9 +336,12 @@ export function buildContextDisplayLabel(options: {
 		phase = 0,
 		tier = "normal",
 	} = options;
-	if (!contextWindow || contextWindow <= 0) return "--";
+	if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) return "--";
 
-	const text = formatContextPercentLabel(percent, contextWindow);
+	if (style !== "gauge" && style !== "text+gauge") {
+		return formatContextPercentLabel(percent, contextWindow);
+	}
+
 	const numericPercent =
 		percent === null || percent === undefined || !Number.isFinite(percent)
 			? 0
@@ -346,8 +349,7 @@ export function buildContextDisplayLabel(options: {
 	const gauge = buildContextGauge(numericPercent, 10, asciiGauge, phase, tier);
 
 	if (style === "gauge") return `[${gauge}]`;
-	if (style === "text+gauge") return `[${gauge}] ${text}`;
-	return text;
+	return `[${gauge}] ${formatContextPercentLabel(percent, contextWindow)}`;
 }
 
 export function formatRuntimeSegment(
@@ -401,10 +403,40 @@ function normalizeDisplayPath(cwd: string): string {
 	return stripped === "" ? withSlashes : stripped;
 }
 
+let cachedHomedirEnvKey: string | undefined;
+let cachedHomedirValue = "";
+
+/** Resolve `homedir()` once per env snapshot; refreshes immediately if tests mutate HOME/USERPROFILE. */
+export function getCachedHomedir(): string {
+	const envKey = `${process.env.HOME ?? "\x01"}\0${process.env.USERPROFILE ?? "\x01"}\0${process.env.HOMEDRIVE ?? "\x01"}\0${process.env.HOMEPATH ?? "\x01"}`;
+	if (cachedHomedirEnvKey === envKey) return cachedHomedirValue;
+	try {
+		cachedHomedirValue = homedir();
+	} catch {
+		cachedHomedirValue = "";
+	}
+	cachedHomedirEnvKey = envKey;
+	return cachedHomedirValue;
+}
+
 function toHomePath(path: string, home: string): string {
 	if (!home) return path;
 	const homeNorm = home.replace(/\\/g, "/").replace(/\/+$/, "");
 	if (!homeNorm) return path;
+	const caseInsensitive =
+		/^[A-Za-z]:(?:\/|$)/.test(homeNorm) ||
+		/^\/\/[^/]/.test(homeNorm) ||
+		process.platform === "win32";
+	if (caseInsensitive) {
+		if (
+			path.length >= homeNorm.length &&
+			path.slice(0, homeNorm.length).toLowerCase() === homeNorm.toLowerCase() &&
+			(path.length === homeNorm.length || path[homeNorm.length] === "/")
+		) {
+			return path.length === homeNorm.length ? "~" : `~${path.slice(homeNorm.length)}`;
+		}
+		return path;
+	}
 	if (path === homeNorm) return "~";
 	if (path.startsWith(`${homeNorm}/`)) return `~${path.slice(homeNorm.length)}`;
 	return path;
@@ -436,15 +468,7 @@ export function formatCwdLabel(cwd: string, cwdIcon: string, options?: FormatCwd
 	const normalized = normalizeDisplayPath(sanitizeDisplayText(cwd));
 	let pathText: string;
 	if (mode === "full") {
-		const home =
-			options?.home ??
-			(() => {
-				try {
-					return homedir();
-				} catch {
-					return "";
-				}
-			})();
+		const home = options?.home ?? getCachedHomedir();
 		pathText = applyPathDepth(toHomePath(normalized, home), options?.depth ?? 0);
 	} else if (normalized === "/") {
 		pathText = "/";
@@ -484,8 +508,8 @@ export function formatUsernameHostLabel(icon: string): string {
 	return icon ? `${icon} ${userHostLabel}` : userHostLabel;
 }
 
-export function formatTimeLabel(icon: string): string {
-	const now = new Date();
+export function formatTimeLabel(icon: string, nowMs = Date.now()): string {
+	const now = new Date(nowMs);
 	const hours = String(now.getHours()).padStart(2, "0");
 	const minutes = String(now.getMinutes()).padStart(2, "0");
 	const label = `${hours}:${minutes}`;

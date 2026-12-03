@@ -228,3 +228,86 @@ test("Pi's real assistant message renders tagged thinking as a trail", async (t)
 	assert.doesNotMatch(text, /<\/?thinking>/);
 	assert.match(text, /I'll start by listing the commits\./);
 });
+
+test("splitTaggedThinking handles CRLF fences, inner fenced code blocks, inline spans, and unclosed inner fences", () => {
+	// 1. CRLF fenced code outside <thinking> must not leak fence state onto following real tag.
+	const crlf = "```xml\r\n<thinking>\r\nfake\r\n</thinking>\r\n```\r\n<thinking>real</thinking>";
+	const crlfSegs = splitTaggedThinking(crlf);
+	assert.equal(crlfSegs?.filter((s) => s.kind === "thinking").length, 1);
+	const crlfThink = crlfSegs?.find((s) => s.kind === "thinking");
+	assert.equal(crlfThink?.kind === "thinking" ? crlfThink.body : undefined, "real");
+
+	// 2. Backtick and tilde fences INSIDE <thinking> protect literal </thinking> examples.
+	const innerBt = "<thinking>\ncheck:\n```xml\n</thinking>\n```\nstill thinking\n</thinking>\nAnswer";
+	const btSegs = splitTaggedThinking(innerBt);
+	assert.equal(btSegs?.length, 2);
+	assert.equal(btSegs?.[0]?.kind, "thinking");
+	if (btSegs?.[0]?.kind === "thinking") {
+		assert.equal(btSegs[0].closed, true);
+		assert.ok(btSegs[0].body.includes("still thinking"));
+	}
+
+	const innerTilde = "<thinking>\r\n~~~\r\n</thinking>\r\n~~~\r\nafter\r\n</thinking>";
+	const tildeSegs = splitTaggedThinking(innerTilde);
+	assert.equal(tildeSegs?.length, 1);
+	if (tildeSegs?.[0]?.kind === "thinking") {
+		assert.equal(tildeSegs[0].closed, true);
+		assert.ok(tildeSegs[0].body.includes("after"));
+	}
+
+	// 3. 4-backtick fence containing a 3-backtick line stays open until 4 backticks close it.
+	const fourBt = "<thinking>\n````\n```\n</thinking>\n````\ndone\n</thinking>";
+	const fourSegs = splitTaggedThinking(fourBt);
+	assert.equal(fourSegs?.length, 1);
+	if (fourSegs?.[0]?.kind === "thinking") {
+		assert.equal(fourSegs[0].closed, true);
+		assert.ok(fourSegs[0].body.includes("done"));
+	}
+
+	// 4. Inline ```code``` on one line inside <thinking> does NOT open a fenced block (CommonMark §4.5).
+	const inlineSpan = "<thinking>\nsee ```code``` here\n</thinking>\ntail";
+	const inlineSegs = splitTaggedThinking(inlineSpan);
+	assert.equal(inlineSegs?.length, 2);
+	assert.equal(inlineSegs?.[0]?.kind === "thinking" && inlineSegs[0].closed, true);
+
+	// 5. Unclosed inner fence swallows </thinking> so the thinking block stays unclosed.
+	const unclosedFence = "<thinking>\n```\n</thinking>\nmore";
+	const unclosedSegs = splitTaggedThinking(unclosedFence);
+	assert.equal(unclosedSegs?.length, 1);
+	assert.equal(unclosedSegs?.[0]?.kind === "thinking" && unclosedSegs[0].closed, false);
+
+	// 6. Multiple thinking blocks in one message.
+	const multi = "<thinking>one</thinking>\nmid\n<think>two</think>\nend";
+	const multiSegs = splitTaggedThinking(multi);
+	assert.equal(multiSegs?.filter((s) => s.kind === "thinking").length, 2);
+});
+
+test("buildThinkingTrail handles 150k backtick runs without stack overflow and keeps empty-tag narrow parity", () => {
+	setColorMode("none");
+	const huge = "a`".repeat(150_000);
+	const trail = buildThinkingTrail(huge, 100);
+	assert.ok(trail && trail.includes("✦ Thought trail"));
+	assert.equal(buildTaggedThinkingTrail("<thinking></thinking>\nHi", 5), "Hi");
+	assert.equal(buildTaggedThinkingTrail("<thinking>step</thinking>\nHi", 5), undefined);
+});
+
+test("splitTaggedThinking stays linear on large thinking blocks with late tilde or backtick fences", () => {
+	const prefix = "a\n".repeat(40_000);
+	for (const fence of ["~~~", "```"] as const) {
+		const input = `<thinking>\n${prefix}${fence}\n</thinking>\n${fence}\n</thinking>\nAnswer`;
+		const t0 = performance.now();
+		const segments = splitTaggedThinking(input);
+		const elapsedMs = performance.now() - t0;
+		assert.equal(segments?.length, 2, `fence=${fence}`);
+		assert.equal(segments?.[0]?.kind, "thinking");
+		if (segments?.[0]?.kind === "thinking") {
+			assert.equal(segments[0].closed, true);
+			assert.ok(segments[0].body.includes(`${fence}\n</thinking>\n${fence}`));
+		}
+		assert.deepEqual(segments?.[1], { kind: "text", text: "\nAnswer" });
+		assert.ok(
+			elapsedMs < 1_000,
+			`late ${fence} fence scan on 40k lines took ${elapsedMs.toFixed(1)}ms (expected linear time)`,
+		);
+	}
+});

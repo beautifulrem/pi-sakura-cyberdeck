@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -14,8 +14,9 @@ test("≤1.1.6 configs with the editor off keep stock message styling", () => {
 	assert.equal(mergeConfig({ features: { editor: false, messageStyle: true } }).features.messageStyle, true);
 });
 
-test("any legacy fixedEditor block is detected and removable; notice only when it was enabled", () => {
+test("any legacy fixedEditor block is detected and removable; notice only when it was enabled", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "zentui-legacy-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const path = join(dir, "config.json");
 	writeFileSync(path, JSON.stringify({ fixedEditor: { enabled: false }, colors: { cost: "mdCode" } }));
 	const loaded = loadConfigWithDiagnostics(path);
@@ -33,8 +34,9 @@ test('/zentui format "" clears the format', () => {
 	assert.deepEqual(parseFormatCommand('format "$cwd"'), { value: "$cwd" });
 });
 
-test("matrix config writes atomically and round-trips", () => {
+test("matrix config writes atomically and round-trips", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "matrix-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const path = join(dir, "sub", "matrix.json");
 	const config = { ...loadMatrixConfig(join(dir, "missing.json")).config, enabled: true, fps: 12 };
 	assert.equal(saveMatrixConfig(config, path), undefined);

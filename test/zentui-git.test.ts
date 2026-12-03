@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseGitNumstat, parseGitStatusPorcelain } from "../extensions/zentui/git";
@@ -100,6 +100,7 @@ test("readGitStatus runs against a real repository when git is available", async
 	}
 	const { readGitStatus } = await import("../extensions/zentui/git");
 	const dir = mkdtempSync(join(tmpdir(), "zentui-git-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	assert.deepEqual(await readGitStatus(dir, { readState: true }), { kind: "not_a_repo" });
 	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 	writeFileSync(join(dir, "a.txt"), "a");
@@ -113,4 +114,47 @@ test("readGitStatus runs against a real repository when git is available", async
 		assert.equal(result.status.branch, "main");
 		assert.equal(result.status.gitStateLabel, "REBASING 2/5");
 	}
+});
+
+test("porcelain parser handles CRLF, multi-space paths, ignored lines, and degenerate rows", () => {
+	const payload = [
+		"# branch.oid abcdef1234567890",
+		"# branch.head main",
+		"1 A. N... 000000 100644 100644 000 aaa path with   spaces\tand\ttabs.ts",
+		"1 MT N... 100644 100644 120000 aaa bbb file",
+		"1 DD N... 100644 000000 000000 aaa 000 both-deleted",
+		"2 C. N... 100644 100644 100644 aaa bbb C100 copied.ts\torig.ts",
+		"1 ",
+		"1 M",
+		"! ignored.log",
+		"? untracked with spaces.txt",
+	].join("\r\n");
+	const parsed = parseGitStatusPorcelain(payload);
+	assert.equal(parsed.branch, "main");
+	assert.equal(parsed.staged, 4); // A., MT, C., and degenerate "1 M"
+	assert.equal(parsed.typechanged, 1); // MT
+	assert.equal(parsed.deleted, 2); // DD (x=D and y=D)
+	assert.equal(parsed.untracked, 1);
+});
+
+test("applyProjectRefreshToState treats aborted probe results as a no-op without marking gitUnavailable", () => {
+	const state = createInitialState(emptyGitStatus());
+	applyProjectRefreshToState(state, {
+		cwd: "/p",
+		previousCwd: undefined,
+		git: { kind: "ok", status: parseGitStatusPorcelain(PORCELAIN_V2) },
+		runtime: { kind: "ok", runtime: { name: "nodejs", symbol: "n", style: "", version: "v22.0.0" } },
+		packageVersion: { kind: "ok", result: { ecosystem: "nodejs", version: "1.0.0" } },
+	});
+	applyProjectRefreshToState(state, {
+		cwd: "/p",
+		previousCwd: "/p",
+		git: { kind: "aborted" },
+		runtime: { kind: "aborted" },
+		packageVersion: { kind: "aborted" },
+	});
+	assert.equal(state.gitUnavailable, false);
+	assert.equal(state.modified, 1);
+	assert.equal(state.runtime?.version, "v22.0.0");
+	assert.equal(state.packageVersion?.version, "1.0.0");
 });

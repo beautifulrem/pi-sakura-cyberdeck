@@ -9,7 +9,7 @@
  *   composer.json  → php
  */
 
-import { readFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 export type PackageVersionResult = {
@@ -19,9 +19,14 @@ export type PackageVersionResult = {
 	version: string;
 };
 
+export type ReadPackageVersionOptions = {
+	signal?: AbortSignal;
+};
+
 export type PackageVersionReadResult =
 	| { kind: "ok"; result: PackageVersionResult | null }
-	| { kind: "error" };
+	| { kind: "error" }
+	| { kind: "aborted" };
 
 const MAX_VERSION_LENGTH = 64;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -133,20 +138,95 @@ const MANIFESTS: readonly {
 	{ file: "composer.json", ecosystem: "php", parse: readJsonVersion },
 ];
 
-function readManifest(path: string): string | undefined {
-	try {
-		const raw = readFileSync(path, "utf8");
-		return raw.length > MAX_MANIFEST_BYTES ? undefined : raw;
-	} catch {
-		return undefined;
+type ManifestCacheEntry = {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	version: string | undefined;
+};
+
+const MANIFEST_CACHE_MAX = 64;
+const manifestCache = new Map<string, ManifestCacheEntry>();
+
+function isAbortError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const err = error as { name?: unknown; code?: unknown };
+	return err.name === "AbortError" || err.code === "ABORT_ERR";
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+	if (signal?.reason instanceof Error) return signal.reason;
+	const error = new Error("The operation was aborted");
+	error.name = "AbortError";
+	(error as Error & { code?: string }).code = "ABORT_ERR";
+	return error;
+}
+
+function setManifestCache(key: string, entry: ManifestCacheEntry): void {
+	manifestCache.delete(key);
+	manifestCache.set(key, entry);
+	while (manifestCache.size > MANIFEST_CACHE_MAX) {
+		const oldest = manifestCache.keys().next().value;
+		if (oldest === undefined) break;
+		manifestCache.delete(oldest);
 	}
 }
 
-export function readPackageVersion(cwd: string): PackageVersionResult | null {
+export async function readPackageVersion(
+	cwd: string,
+	options: ReadPackageVersionOptions = {},
+): Promise<PackageVersionResult | null> {
+	const signal = options.signal;
 	for (const manifest of MANIFESTS) {
-		const raw = readManifest(join(cwd, manifest.file));
-		if (raw === undefined) continue;
+		if (signal?.aborted) throw createAbortError(signal);
+		const path = join(cwd, manifest.file);
+		const cacheKey = `${cwd}\0${manifest.file}`;
+
+		let fileStat: Awaited<ReturnType<typeof stat>>;
+		try {
+			fileStat = await stat(path);
+		} catch {
+			manifestCache.delete(cacheKey);
+			continue;
+		}
+		if (signal?.aborted) throw createAbortError(signal);
+
+		// Reject directories, FIFOs/sockets, empty files, and oversized manifests BEFORE readFile.
+		if (!fileStat.isFile() || fileStat.size <= 0 || fileStat.size > MAX_MANIFEST_BYTES) {
+			manifestCache.delete(cacheKey);
+			continue;
+		}
+
+		const cached = manifestCache.get(cacheKey);
+		if (
+			cached &&
+			cached.mtimeMs === fileStat.mtimeMs &&
+			cached.size === fileStat.size &&
+			cached.ino === fileStat.ino
+		) {
+			manifestCache.delete(cacheKey);
+			manifestCache.set(cacheKey, cached);
+			if (cached.version) return { ecosystem: manifest.ecosystem, version: cached.version };
+			continue;
+		}
+
+		let raw: string;
+		try {
+			raw = await readFile(path, { encoding: "utf8", signal });
+		} catch (error) {
+			if (signal?.aborted || isAbortError(error)) throw error;
+			continue;
+		}
+		if (signal?.aborted) throw createAbortError(signal);
+		if (Buffer.byteLength(raw, "utf8") > MAX_MANIFEST_BYTES) continue;
+
 		const version = manifest.parse(raw);
+		setManifestCache(cacheKey, {
+			mtimeMs: fileStat.mtimeMs,
+			size: fileStat.size,
+			ino: fileStat.ino,
+			version,
+		});
 		if (version) return { ecosystem: manifest.ecosystem, version };
 	}
 	return null;
@@ -156,10 +236,18 @@ export function readPackageVersion(cwd: string): PackageVersionResult | null {
  * Async wrapper for the project-refresh path. `null` (no manifest) is `ok`
  * so the caller clears the segment; exceptions become `error` (keep last-good).
  */
-export async function readPackageVersionResult(cwd: string): Promise<PackageVersionReadResult> {
+export async function readPackageVersionResult(
+	cwd: string,
+	options: ReadPackageVersionOptions = {},
+): Promise<PackageVersionReadResult> {
+	const signal = options.signal;
+	if (signal?.aborted) return { kind: "aborted" };
 	try {
-		return { kind: "ok", result: readPackageVersion(cwd) };
-	} catch {
+		const result = await readPackageVersion(cwd, options);
+		if (signal?.aborted) return { kind: "aborted" };
+		return { kind: "ok", result };
+	} catch (error) {
+		if (signal?.aborted || isAbortError(error)) return { kind: "aborted" };
 		return { kind: "error" };
 	}
 }

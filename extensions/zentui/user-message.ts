@@ -1,6 +1,7 @@
 import { type Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { getColorMode, paintFg, type RGB } from "../shared/color";
+import { normalizeWidth, sameLines } from "../shared/tui-context";
 import type { PolishedTuiConfig } from "./config";
 import { renderSakuraFrameGradient } from "./gradient";
 import { installPrototypePatch } from "./prototype-patch-registry";
@@ -27,12 +28,6 @@ type UserMessageCard = {
 const RAIL_RGB: RGB = [242, 167, 198];
 const MIN_WIDTH = 8;
 
-function sameLines(a: readonly string[], b: readonly string[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-	return true;
-}
-
 function railFor(config: PolishedTuiConfig | undefined): { text: string; columns: number } {
 	if (!config || config.features?.copyFriendly) return { text: "", columns: 0 };
 	const glyph = typeof config.icons?.rail === "string" ? config.icons.rail : "▐";
@@ -57,8 +52,12 @@ function railLine(line: string, rail: string): string {
 	return `${markers}${rail}${line.slice(markers.length)}`;
 }
 
-export function renderUserMessageCard(inner: readonly string[], width: number, rail: string,
-	border = renderSakuraFrameGradient("─".repeat(width))): string[] {
+export function renderUserMessageCard(
+	inner: readonly string[],
+	width: number,
+	rail: string,
+	border = renderSakuraFrameGradient("─".repeat(normalizeWidth(width))),
+): string[] {
 	const lines: string[] = [border];
 	for (const line of inner) lines.push(railLine(line, rail));
 	lines.push(border);
@@ -75,9 +74,18 @@ export function installUserMessageStyle(
 		"render",
 		"user-message-render",
 		({ predecessor, receiver, args }) => {
-			const width = args[0];
-			if (typeof width !== "number" || width < MIN_WIDTH) {
+			const rawWidth = args[0];
+			if (typeof rawWidth !== "number") {
 				return Reflect.apply(predecessor, receiver, args);
+			}
+			const width = normalizeWidth(rawWidth);
+			if (width <= 0) {
+				cards.delete(receiver as object);
+				return [];
+			}
+			if (width < MIN_WIDTH) {
+				cards.delete(receiver as object);
+				return Reflect.apply(predecessor, receiver, width === rawWidth ? args : [width, ...args.slice(1)]);
 			}
 			const config = getConfig?.();
 			const rail = railFor(config);
@@ -88,7 +96,11 @@ export function installUserMessageStyle(
 			const theme = config?.colorSources?.userMessages === "theme" ? getTheme?.() : undefined;
 			// The brand frame stays gradient; colorSources.userMessages controls the rail only.
 			const border = renderSakuraFrameGradient("─".repeat(width));
-			const paintedRail = theme ? safeThemeFg(theme, "accent", rail.text) : paintFg(RAIL_RGB, rail.text);
+			const paintedRail = rail.text
+				? theme
+					? safeThemeFg(theme, "accent", rail.text)
+					: paintFg(RAIL_RGB, rail.text)
+				: "";
 			const chromeKey = `${paintedRail}\0${border}\0${getColorMode()}`;
 			const cached = cards.get(receiver as object);
 			if (
@@ -99,7 +111,7 @@ export function installUserMessageStyle(
 			) {
 				return cached.lines;
 			}
-			const card = renderUserMessageCard(lines, width, rail.text ? paintedRail : "", border);
+			const card = renderUserMessageCard(lines, width, paintedRail, border);
 			cards.set(receiver as object, { width, chromeKey, inner: lines, lines: card });
 			return card;
 		},

@@ -22,6 +22,7 @@ import {
 	frameBottom,
 	frameTop,
 	installToolExecutionStyle,
+	mapCardMouseEvent,
 } from "../extensions/zentui/tool-execution";
 import { installUserMessageStyle } from "../extensions/zentui/user-message";
 
@@ -476,5 +477,179 @@ test("rows wider than the card are clipped so the right rail stays inside", () =
 			assert.ok(visibleWidth(line) <= width, `width ${width}: ${visibleWidth(line)}`);
 			assert.ok(/[│╮╯]$/.test(strip(line)), `width ${width}: row keeps its right edge`);
 		}
+	}
+});
+
+test("railLine resets unclosed SGR before padding/right rail and omits resets in NO_COLOR mode", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+
+	const bgComp: Component = {
+		render: () => ["\x1b[41mred bg unclosed", "\x1b[32mclosed\x1b[0m", "plain text"],
+		invalidate() {},
+	};
+	const tool = new ToolExecutionComponent(
+		"read_file",
+		"call-sgr",
+		{ path: "a.ts" },
+		{},
+		{ renderShell: "self", renderCall: () => bgComp, renderResult: () => textComponent("ok") },
+		ui,
+		"/tmp",
+	);
+	finish(tool, false);
+
+	setColorMode("truecolor");
+	const colored = tool.render(40);
+	const unclosedRow = colored.find((l) => l.includes("red bg unclosed"))!;
+	assert.ok(unclosedRow.includes("red bg unclosed\x1b[0m "), "unclosed SGR must reset before padding");
+	const closedRow = colored.find((l) => l.includes("closed"))!;
+	assert.ok(!closedRow.includes("\x1b[0m\x1b[0m"), "already-reset body must not duplicate reset");
+
+	setColorMode("none");
+	const plain = tool.render(40);
+	const plainBgRow = plain.find((l) => l.includes("red bg unclosed"))!;
+	assert.ok(!plainBgRow.includes("red bg unclosed\x1b[0m"), "NO_COLOR must not inject reset");
+});
+
+test("diffStats handles CRLF and empty context lines inside unified diff hunks", () => {
+	const crlfDiff = [
+		"--- a/first.ts",
+		"+++ b/first.ts",
+		"@@ -1,3 +1,3 @@",
+		" before",
+		"",
+		"-old",
+		"+new",
+		"\\ No newline at end of file",
+		"--- a/second.ts",
+		"+++ b/second.ts",
+		"@@ -1,1 +1,2 @@",
+		" keep",
+		"+added",
+	].join("\r\n");
+	assert.deepEqual(diffStats(crlfDiff), { added: 2, removed: 1 });
+});
+
+test("frameTop preserves grapheme clusters and tool/user/selector components guard invalid widths cleanly", () => {
+	for (const width of [10, 15, 25, 40]) {
+		const top = frameTop("TOOL 👨‍👩‍👧‍👦 🇯🇵", width);
+		assert.equal(visibleWidth(top), width, `width=${width}: ${top}`);
+		assert.ok(!top.includes("\u200d─"), "must never split a ZWJ grapheme cluster");
+	}
+	for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5, 0, 0.5]) {
+		assert.equal(frameTop("TOOL", bad), "");
+		assert.equal(frameBottom(bad), "");
+	}
+
+	const tool = makeTool({ body: "ok" });
+	finish(tool, false);
+	const user = new UserMessageComponent("hello", {
+		paddingX: 0,
+		paddingY: 0,
+		codeBlockIndent: "  ",
+	} as never);
+	for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5, 0, 0.5]) {
+		assert.deepEqual(tool.render(bad), [], `tool w=${String(bad)}`);
+		assert.deepEqual(user.render(bad), [], `user w=${String(bad)}`);
+	}
+});
+
+test("ToolExecutionComponent.handleMouse forwards captured drag and release across card chrome", () => {
+	const received: Array<{ type: string; x: number; y: number }> = [];
+	const tool = makeTool({ renderShell: "self", body: "drag target row" });
+	finish(tool, false);
+	const width = 50;
+	const lines = tool.render(width);
+	const bodyRow = lines.findIndex((line) => strip(line).includes("drag target row"));
+	assert.ok(bodyRow > 1, `expected body row in card: ${lines.map(strip).join("\n")}`);
+
+	// Hook the real selfRenderContainer on this instance so ToolExecutionComponent.handleMouse
+	// itself returns { capture: true } and receives subsequent drag/release on rail cells (x=0).
+	const container = (tool as unknown as {
+		selfRenderContainer: { handleMouse: (e: { type: string; x: number; y: number }) => unknown };
+	}).selfRenderContainer;
+	container.handleMouse = (event) => {
+		received.push({ type: event.type, x: event.x, y: event.y });
+		return event.type === "press" ? { capture: true } : { handled: true };
+	};
+
+	const makeMouse = (type: "press" | "drag" | "release" | "move", x: number, y: number) => ({
+		type,
+		button: type === "move" ? ("none" as const) : ("left" as const),
+		x,
+		y,
+		screenX: x,
+		screenY: y,
+		width,
+		height: lines.length,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	});
+
+	// Press inside body captures mouse in tool-execution's WeakMap.
+	const press = tool.handleMouse(makeMouse("press", 4, bodyRow));
+	assert.equal(press?.capture, true);
+	// Drag onto left rail (x=0) would normally be dropped by mapCardMouseEvent, but capture forwards it!
+	tool.handleMouse(makeMouse("drag", 0, bodyRow));
+	// Release onto left rail forwards and clears capture.
+	tool.handleMouse(makeMouse("release", 0, bodyRow));
+	// Move on left rail after release is dropped by the frame.
+	assert.equal(tool.handleMouse(makeMouse("move", 0, bodyRow)), undefined);
+	assert.deepEqual(received, [
+		{ type: "press", x: 2, y: bodyRow - 2 },
+		{ type: "drag", x: -2, y: bodyRow - 2 },
+		{ type: "release", x: -2, y: bodyRow - 2 },
+	]);
+
+	// mapCardMouseEvent with active capture also maps events over the title row (y=1, x=0).
+	const mappedTitleDrag = mapCardMouseEvent(
+		makeMouse("drag", 0, 1),
+		undefined,
+		{ x: 2, y: 1, width: width - 3, height: lines.length - 2 },
+	);
+	assert.equal(mappedTitleDrag?.x, -2);
+	assert.equal(mappedTitleDrag?.y, 0);
+});
+
+test("selector-border WeakMap frame cache preserves array reference identity and guards invalid widths", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+
+	class MockSelector extends Container {
+		private body = new Text("item 1", 0, 0);
+		constructor() {
+			super();
+			this.addChild(new DynamicBorder());
+			this.addChild(this.body);
+			this.addChild(new DynamicBorder());
+		}
+		setBody(text: string) {
+			this.body.setText(text);
+		}
+	}
+	const cleanup = patchSelectorBorderStyle(MockSelector.prototype);
+	t.after(cleanup);
+
+	const selector = new MockSelector();
+	const first = selector.render(30);
+	assert.equal(selector.render(30), first, "unchanged selector returns identical cached array reference");
+
+	const wider = selector.render(40);
+	assert.notEqual(wider, first);
+	assert.equal(selector.render(40), wider);
+
+	setColorMode("256color");
+	const mode256 = selector.render(40);
+	assert.notEqual(mode256, wider);
+
+	selector.setBody("item 2");
+	const updated = selector.render(40);
+	assert.notEqual(updated, mode256);
+
+	for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -5, 0, 0.5]) {
+		assert.deepEqual(selector.render(bad), [], `selector w=${String(bad)}`);
 	}
 });

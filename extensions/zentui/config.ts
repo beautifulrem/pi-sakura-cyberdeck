@@ -1,19 +1,12 @@
-import { randomUUID } from "node:crypto";
-import {
-	closeSync,
-	fchmodSync,
-	fsyncSync,
-	lstatSync,
-	openSync,
-	readFileSync,
-	realpathSync,
-	renameSync,
-	statSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	describeConfigError,
+	isJsonObject,
+	type JsonObject,
+	readJsonConfigFile,
+	writeJsonConfigAtomically,
+} from "../shared/config-file";
 import {
 	ICON_GLYPH_KEYS,
 	type IconGlyphs,
@@ -22,10 +15,9 @@ import {
 	type ResolvedIcons,
 	resolveConfiguredIcons,
 } from "./icons";
-import { isSupportedColorSpec } from "./style";
+import { type ColorSource, type ColorSpec, isSupportedColorSpec } from "./style";
 
-export type ColorSpec = string;
-export type ColorSource = "theme" | "terminal";
+export type { ColorSource, ColorSpec } from "./style";
 export type { IconMode } from "./icons";
 
 export type ContextStyle = "text" | "gauge" | "text+gauge";
@@ -189,7 +181,12 @@ export const FOOTER_FORMAT_ALIASES: Record<string, string> = {
 	separator: "sep",
 };
 
-const configPath = join(getAgentDir(), "sakura-cyberdeck-zentui.json");
+const CONFIG_FILENAME = "sakura-cyberdeck-zentui.json";
+
+/** Resolve the Zentui config path lazily so Pi `--agent-dir` / `PI_CODING_AGENT_DIR` changes after import take effect. */
+export function getConfigPath(): string {
+	return join(getAgentDir(), CONFIG_FILENAME);
+}
 
 // ---------------------------------------------------------------------------
 // Defaults — the single source of truth. `defaultConfig` below is literally
@@ -281,11 +278,8 @@ const DEFAULT_EXTENSION_PLACEMENTS: Record<string, ExtensionStatusPlacement> = {
 	"xai-usage": "right",
 };
 
-type ConfigRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is ConfigRecord {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+type ConfigRecord = JsonObject;
+const isRecord = isJsonObject;
 
 /** Prototype-free record so user-controlled keys like `__proto__` stay plain data. */
 function nullProtoRecord<T>(entries: Iterable<readonly [string, T]>): Record<string, T> {
@@ -344,15 +338,22 @@ function parseContextThresholds(value: unknown): ContextThresholds {
 	return { warning, error };
 }
 
+const MAX_PATH_DISPLAY_DEPTH = 5;
+
+export function isPathDisplayMode(value: unknown): value is PathDisplayMode {
+	return value === "full" || value === "basename";
+}
+
+function normalizePathDisplayDepth(value: unknown): number | undefined {
+	if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+	return Math.max(0, Math.min(MAX_PATH_DISPLAY_DEPTH, Math.floor(value)));
+}
+
 function parsePathDisplay(value: unknown): PathDisplayConfig {
 	const defaults = DEFAULT_PATH_DISPLAY;
 	if (!isRecord(value)) return { ...defaults };
-	const mode = value.mode === "full" || value.mode === "basename" ? value.mode : defaults.mode;
-	const rawDepth = value.depth;
-	const depth =
-		typeof rawDepth === "number" && Number.isFinite(rawDepth) && rawDepth >= 0
-			? Math.min(5, Math.floor(rawDepth))
-			: defaults.depth;
+	const mode = isPathDisplayMode(value.mode) ? value.mode : defaults.mode;
+	const depth = normalizePathDisplayDepth(value.depth) ?? defaults.depth;
 	return { mode, depth };
 }
 
@@ -547,6 +548,10 @@ export function isExtensionStatusColorMode(value: unknown): value is ExtensionSt
 	return value === "zentui" || value === "original";
 }
 
+function isValidExtensionStatusKey(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
 function normalizeExtensionStatuses(record: Record<string, unknown>): ExtensionStatusesConfig {
 	const explicitDefault = isExtensionStatusPlacement(record.defaultPlacement);
 	const defaultPlacement = isExtensionStatusPlacement(record.defaultPlacement)
@@ -560,7 +565,7 @@ function normalizeExtensionStatuses(record: Record<string, unknown>): ExtensionS
 		...(isRecord(record.placements)
 			? Object.entries(record.placements).filter(
 					(entry): entry is [string, ExtensionStatusPlacement] =>
-						isExtensionStatusPlacement(entry[1]),
+						isValidExtensionStatusKey(entry[0]) && isExtensionStatusPlacement(entry[1]),
 				)
 			: []),
 	]);
@@ -568,7 +573,7 @@ function normalizeExtensionStatuses(record: Record<string, unknown>): ExtensionS
 		isRecord(record.colorModes)
 			? Object.entries(record.colorModes).filter(
 					(entry): entry is [string, ExtensionStatusColorMode] =>
-						isExtensionStatusColorMode(entry[1]),
+						isValidExtensionStatusKey(entry[0]) && isExtensionStatusColorMode(entry[1]),
 				)
 			: [],
 	);
@@ -619,83 +624,27 @@ function validFooterSegmentEntries(record: Record<string, unknown>): Partial<Foo
 	) as Partial<FooterSegmentsConfig>;
 }
 
-type ConfigFileState =
-	| { kind: "missing"; record: ConfigRecord; writePath: string }
-	| { kind: "valid"; record: ConfigRecord; writePath: string; mode: number }
-	| { kind: "corrupt"; error: unknown };
-
-function errorCode(error: unknown): string | undefined {
-	return typeof error === "object" && error !== null && "code" in error
-		? String(error.code)
-		: undefined;
-}
-
-function readConfigFileState(path: string): ConfigFileState {
-	let writePath = path;
-	try {
-		const pathStat = lstatSync(path);
-		if (pathStat.isSymbolicLink()) writePath = realpathSync(path);
-		const targetStat = statSync(writePath);
-		const parsed = JSON.parse(readFileSync(writePath, "utf8"));
-		return isRecord(parsed)
-			? { kind: "valid", record: parsed, writePath, mode: targetStat.mode & 0o7777 }
-			: { kind: "corrupt", error: new Error("top-level value must be a JSON object") };
-	} catch (error) {
-		if (errorCode(error) === "ENOENT") {
-			try {
-				lstatSync(path);
-			} catch (pathError) {
-				if (errorCode(pathError) === "ENOENT")
-					return { kind: "missing", record: {}, writePath: path };
-			}
-		}
-		return { kind: "corrupt", error };
-	}
-}
-
-function writeConfigAtomically(path: string, record: ConfigRecord, mode?: number): void {
-	const tempPath = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-	let file: number | undefined;
-	try {
-		file = openSync(tempPath, "wx", mode ?? 0o666);
-		if (mode !== undefined) fchmodSync(file, mode);
-		writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-		fsyncSync(file);
-		closeSync(file);
-		file = undefined;
-		renameSync(tempPath, path);
-	} catch (error) {
-		if (file !== undefined) {
-			try {
-				closeSync(file);
-			} catch {}
-		}
-		try {
-			unlinkSync(tempPath);
-		} catch (cleanupError) {
-			if (errorCode(cleanupError) !== "ENOENT") {
-				// Preserve the persistence failure; the best-effort cleanup error is secondary.
-			}
-		}
-		throw error;
-	}
-}
-
-function mutateConfig(path: string, mutate: (record: ConfigRecord) => void): PolishedTuiConfig {
-	const state = readConfigFileState(path);
-	if (state.kind === "corrupt") {
+function mutateConfig(
+	path: string,
+	mutate: (record: ConfigRecord) => boolean | void,
+): PolishedTuiConfig {
+	const state = readJsonConfigFile(path);
+	if (state.kind !== "missing" && state.kind !== "valid") {
 		const detail = state.error instanceof Error ? ` (${state.error.message})` : "";
 		throw new Error(
 			`Refusing to save Zentui config because ${path} is corrupt or unreadable; fix or remove it first.${detail}`,
 		);
 	}
-	mutate(state.record);
-	writeConfigAtomically(
+	const record: ConfigRecord = state.kind === "valid" ? state.record : {};
+	if (mutate(record) === false) {
+		return mergeConfig(record);
+	}
+	writeJsonConfigAtomically(
 		state.writePath,
-		state.record,
-		state.kind === "valid" ? state.mode : undefined,
+		`${JSON.stringify(record, null, 2)}\n`,
+		state.kind === "valid" ? { mode: state.mode } : undefined,
 	);
-	return mergeConfig(state.record);
+	return mergeConfig(record);
 }
 
 export function mergeConfig(parsed: unknown): PolishedTuiConfig {
@@ -775,34 +724,31 @@ export type ConfigLoadResult = {
 	hasLegacyFixedEditor: boolean;
 };
 
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
-export function loadConfigWithDiagnostics(path = configPath): ConfigLoadResult {
-	const state = readConfigFileState(path);
-	if (state.kind === "corrupt") {
+export function loadConfigWithDiagnostics(path = getConfigPath()): ConfigLoadResult {
+	const state = readJsonConfigFile(path);
+	if (state.kind !== "missing" && state.kind !== "valid") {
 		return {
 			config: mergeConfig({}),
-			problem: `${path}: ${describeError(state.error)}`,
+			problem: `${path}: ${describeConfigError(state.error)}`,
 			legacyFixedEditorEnabled: false,
 			hasLegacyFixedEditor: false,
 		};
 	}
-	const legacy = state.record.fixedEditor;
+	const record = state.kind === "valid" ? state.record : {};
+	const legacy = record.fixedEditor;
 	return {
-		config: mergeConfig(state.record),
+		config: mergeConfig(record),
 		legacyFixedEditorEnabled: isRecord(legacy) && legacy.enabled === true,
 		hasLegacyFixedEditor: legacy !== undefined,
 	};
 }
 
-export function loadConfig(path = configPath): PolishedTuiConfig {
+export function loadConfig(path = getConfigPath()): PolishedTuiConfig {
 	return loadConfigWithDiagnostics(path).config;
 }
 
 /** Drop the obsolete `fixedEditor` block (feature removed; Pi has native fullscreen mode). */
-export function removeLegacyFixedEditorConfig(path = configPath): PolishedTuiConfig {
+export function removeLegacyFixedEditorConfig(path = getConfigPath()): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		delete record.fixedEditor;
 	});
@@ -810,7 +756,7 @@ export function removeLegacyFixedEditorConfig(path = configPath): PolishedTuiCon
 
 export function saveColorSourcesPatch(
 	patch: Partial<ColorSourcesConfig>,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		const existing = isRecord(record.colorSources)
@@ -825,7 +771,7 @@ export function saveColorSourcesPatch(
 
 export function saveUiFeaturesPatch(
 	patch: Partial<UiFeaturesConfig>,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		const existing = isRecord(record.features)
@@ -846,7 +792,7 @@ export function saveUiFeaturesPatch(
 
 export function saveFooterSegmentsPatch(
 	patch: Partial<FooterSegmentsConfig>,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		const existing = isRecord(record.footerSegments)
@@ -859,13 +805,13 @@ export function saveFooterSegmentsPatch(
 	});
 }
 
-export function saveFooterFormatPatch(value: string, path = configPath): PolishedTuiConfig {
+export function saveFooterFormatPatch(value: string, path = getConfigPath()): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		record.footerFormat = typeof value === "string" ? value : "";
 	});
 }
 
-export function saveIconsModePatch(mode: IconMode, path = configPath): PolishedTuiConfig {
+export function saveIconsModePatch(mode: IconMode, path = getConfigPath()): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		const existing = isRecord(record.icons) ? { ...(record.icons as Record<string, unknown>) } : {};
 		record.icons = {
@@ -875,7 +821,10 @@ export function saveIconsModePatch(mode: IconMode, path = configPath): PolishedT
 	});
 }
 
-export function saveContextStylePatch(style: ContextStyle, path = configPath): PolishedTuiConfig {
+export function saveContextStylePatch(
+	style: ContextStyle,
+	path = getConfigPath(),
+): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		record.contextStyle = parseContextStyle(style);
 	});
@@ -883,7 +832,7 @@ export function saveContextStylePatch(style: ContextStyle, path = configPath): P
 
 export function saveSeparatorPatch(
 	separator: SeparatorStyle,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		record.separator = parseSeparatorStyle(separator);
@@ -892,21 +841,25 @@ export function saveSeparatorPatch(
 
 export function savePathDisplayPatch(
 	patch: Partial<PathDisplayConfig>,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
+		if (!isRecord(patch)) return false;
+		const hasValidMode = isPathDisplayMode(patch.mode);
+		const depth = normalizePathDisplayDepth(patch.depth);
+		if (!hasValidMode && depth === undefined) return false;
 		const existing = isRecord(record.pathDisplay)
 			? { ...(record.pathDisplay as Record<string, unknown>) }
 			: {};
-		if (patch.mode !== undefined) existing.mode = patch.mode;
-		if (patch.depth !== undefined) existing.depth = patch.depth;
+		if (hasValidMode) existing.mode = patch.mode;
+		if (depth !== undefined) existing.depth = depth;
 		record.pathDisplay = existing;
 	});
 }
 
 export function saveGitBranchPatch(
 	patch: Partial<GitBranchConfig>,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		const existing = isRecord(record.gitBranch)
@@ -921,9 +874,12 @@ export function saveGitBranchPatch(
 export function saveExtensionStatusPlacement(
 	key: string,
 	placement: ExtensionStatusPlacement,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
+		if (!isValidExtensionStatusKey(key) || !isExtensionStatusPlacement(placement)) {
+			return false;
+		}
 		const existingExtensionStatuses = isRecord(record.extensionStatuses)
 			? { ...(record.extensionStatuses as Record<string, unknown>) }
 			: {};
@@ -948,9 +904,12 @@ export function saveExtensionStatusPlacement(
 export function saveExtensionStatusColorMode(
 	key: string,
 	colorMode: ExtensionStatusColorMode,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
+		if (!isValidExtensionStatusKey(key) || !isExtensionStatusColorMode(colorMode)) {
+			return false;
+		}
 		const existingExtensionStatuses = isRecord(record.extensionStatuses)
 			? { ...(record.extensionStatuses as Record<string, unknown>) }
 			: {};
@@ -974,7 +933,7 @@ export function saveExtensionStatusColorMode(
 
 export function saveAnimationsPatch(
 	patch: Partial<AnimationsConfig>,
-	path = configPath,
+	path = getConfigPath(),
 ): PolishedTuiConfig {
 	return mutateConfig(path, (record) => {
 		const existing = isRecord(record.animations) ? { ...record.animations } : {};

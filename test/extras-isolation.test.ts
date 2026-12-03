@@ -8,21 +8,28 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
-// Extensions resolve their config paths at import time from Pi's agent dir. A test run
+// Extensions resolve their config paths lazily from Pi's agent dir. A test run
 // started without PI_CODING_AGENT_DIR must still never read or write ~/.pi/agent.
 test("test harness points Pi's agent dir away from the developer's home", () => {
 	const home = mkdtempSync(join(tmpdir(), "sakura-home-"));
 	try {
 		const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
 		delete env.PI_CODING_AGENT_DIR;
-		const script = `const m = await import(${JSON.stringify(join(root, "extensions/matrix/index.ts"))}); console.log(m.CONFIG_PATH);`;
+		const script = [
+			`const m = await import(${JSON.stringify(join(root, "extensions/matrix/index.ts"))});`,
+			`const z = await import(${JSON.stringify(join(root, "extensions/zentui/config.ts"))});`,
+			`console.log(JSON.stringify({ matrix: m.getConfigPath(), zentui: z.getConfigPath() }));`,
+		].join(" ");
 		const out = execFileSync(
 			process.execPath,
 			["--no-warnings", "--import", "./test/register.mjs", "--input-type=module", "-e", script],
 			{ cwd: root, env, encoding: "utf8" },
 		).trim();
-		assert.ok(out.endsWith("sakura-cyberdeck-matrix.json"), out);
-		assert.ok(!out.startsWith(home), `config path leaked into HOME: ${out}`);
+		const paths = JSON.parse(out) as { matrix: string; zentui: string };
+		assert.ok(paths.matrix.endsWith("sakura-cyberdeck-matrix.json"), paths.matrix);
+		assert.ok(paths.zentui.endsWith("sakura-cyberdeck-zentui.json"), paths.zentui);
+		assert.ok(!paths.matrix.startsWith(home), `matrix config path leaked into HOME: ${paths.matrix}`);
+		assert.ok(!paths.zentui.startsWith(home), `zentui config path leaked into HOME: ${paths.zentui}`);
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}

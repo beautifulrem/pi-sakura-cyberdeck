@@ -73,3 +73,25 @@ test("mixed style specs keep both the modifier and the theme color", () => {
 	assert.equal(renderStyle(theme, "accent", "x"), "<accent>x</accent>");
 	assert.match(renderStyle(theme, "bold red", "x"), /^\x1b\[1;31mx\x1b\[0m$/);
 });
+
+test("planProjectProbes resolves aliases via AST, rejects unclosed tokens and prototype keys, and survives deep nesting", () => {
+	const aliased = planProjectProbes(
+		mergeConfig({ footerFormat: "($directory( [$status]) (${state}) ($commit) ($tag) ($duration))" }),
+	);
+	assert.equal(aliased.git?.readStatus, true);
+	assert.equal(aliased.git?.readState, true);
+	assert.equal(aliased.git?.readExactTag, true);
+	assert.equal(aliased.duration, true);
+
+	const malformed = planProjectProbes(
+		mergeConfig({ footerFormat: "${status $toString $constructor $__proto__" }),
+	);
+	assert.equal(malformed.git, undefined, "unclosed ${status and prototype keys must not trigger git probes");
+	assert.equal(malformed.runtime, false);
+	assert.equal(malformed.packageVersion, false);
+
+	const deep = planProjectProbes(
+		mergeConfig({ footerFormat: `${"(".repeat(5_000)}$status${")".repeat(5_000)}` }),
+	);
+	assert.equal(deep.git?.readStatus, true);
+});

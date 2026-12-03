@@ -33,6 +33,7 @@ const NON_CONTENT_VARS = new Set(["sep", "separator"]);
 
 const PARSE_CACHE_LIMIT = 8;
 const parseCache = new Map<string, FormatToken[]>();
+const formatVariablesCache = new WeakMap<readonly FormatToken[], ReadonlySet<string>>();
 
 /**
  * Tokenize a format string into text/var/fill/group tokens. Results are cached
@@ -45,14 +46,38 @@ const parseCache = new Map<string, FormatToken[]>();
 export function parseFooterFormat(format: string): FormatToken[] {
 	if (!format) return [];
 	const cached = parseCache.get(format);
-	if (cached) return cached;
-	const tokens = parseTokenSlice(format, 0, true).tokens;
+	if (cached) {
+		parseCache.delete(format);
+		parseCache.set(format, cached);
+		return cached;
+	}
+	const tokens = parseTokensIterative(format);
 	if (parseCache.size >= PARSE_CACHE_LIMIT) {
 		const oldest = parseCache.keys().next().value;
 		if (oldest !== undefined) parseCache.delete(oldest);
 	}
 	parseCache.set(format, tokens);
 	return tokens;
+}
+
+/** Collect every variable name referenced in a parsed token tree (iterative, WeakMap-cached). */
+export function collectFormatVariables(tokens: readonly FormatToken[]): ReadonlySet<string> {
+	const cached = formatVariablesCache.get(tokens);
+	if (cached) return cached;
+	const vars = new Set<string>();
+	const pending: Array<readonly FormatToken[]> = [tokens];
+	while (pending.length > 0) {
+		const slice = pending.pop()!;
+		for (const token of slice) {
+			if (token.kind === "var") {
+				vars.add(token.name);
+			} else if (token.kind === "group") {
+				pending.push(token.tokens);
+			}
+		}
+	}
+	formatVariablesCache.set(tokens, vars);
+	return vars;
 }
 
 function makeGroup(tokens: FormatToken[]): GroupToken {
@@ -81,19 +106,16 @@ function makeGroup(tokens: FormatToken[]): GroupToken {
 	};
 }
 
-function parseTokenSlice(
-	format: string,
-	start: number,
-	topLevel = false,
-): { tokens: FormatToken[]; nextIndex: number } {
-	const tokens: FormatToken[] = [];
+function parseTokensIterative(format: string): FormatToken[] {
+	const root: FormatToken[] = [];
+	const stack: FormatToken[][] = [root];
 	const end = format.length;
-	let index = start;
-	let textStart = start;
+	let index = 0;
+	let textStart = 0;
 
 	const flushText = (until: number) => {
 		if (until > textStart) {
-			tokens.push({ kind: "text", value: format.slice(textStart, until) });
+			stack[stack.length - 1]!.push({ kind: "text", value: format.slice(textStart, until) });
 		}
 	};
 
@@ -102,9 +124,8 @@ function parseTokenSlice(
 
 		if (ch === "(") {
 			flushText(index);
-			const nested = parseTokenSlice(format, index + 1, false);
-			tokens.push(makeGroup(nested.tokens));
-			index = nested.nextIndex;
+			stack.push([]);
+			index += 1;
 			textStart = index;
 			continue;
 		}
@@ -112,12 +133,16 @@ function parseTokenSlice(
 		if (ch === ")") {
 			// Nested groups close on `)`. Unmatched top-level `)` is literal text so
 			// trailing tokens like `$cwd) $tokens` are not discarded.
-			if (topLevel) {
+			if (stack.length === 1) {
 				index += 1;
 				continue;
 			}
 			flushText(index);
-			return { tokens, nextIndex: index + 1 };
+			const groupTokens = stack.pop()!;
+			stack[stack.length - 1]!.push(makeGroup(groupTokens));
+			index += 1;
+			textStart = index;
+			continue;
 		}
 
 		if (ch === "$") {
@@ -126,7 +151,9 @@ function parseTokenSlice(
 			if (match) {
 				flushText(index);
 				const name = match[1] ?? match[2] ?? "";
-				tokens.push(name === "fill" ? { kind: "fill" } : { kind: "var", name });
+				stack[stack.length - 1]!.push(
+					name === "fill" ? { kind: "fill" } : { kind: "var", name },
+				);
 				index += match[0].length;
 				textStart = index;
 				continue;
@@ -137,7 +164,11 @@ function parseTokenSlice(
 	}
 
 	flushText(end);
-	return { tokens, nextIndex: end };
+	while (stack.length > 1) {
+		const groupTokens = stack.pop()!;
+		stack[stack.length - 1]!.push(makeGroup(groupTokens));
+	}
+	return root;
 }
 
 /**
@@ -157,7 +188,7 @@ function parseTokenSlice(
  * rendered at most once per call.
  */
 export function renderFormatSplit(
-	tokens: FormatToken[],
+	tokens: readonly FormatToken[],
 	renderVariable: (name: string) => string,
 ): { left: string; middle: string; right: string } {
 	const fills: number[] = [];
@@ -166,7 +197,7 @@ export function renderFormatSplit(
 	}
 	const [first, second] = fills;
 	const slice = (start: number, end: number) =>
-		renderTokens(tokens, start, end, renderVariable).text;
+		renderTokensIterative(tokens, start, end, renderVariable).text;
 	if (first === undefined) return { left: slice(0, tokens.length), middle: "", right: "" };
 	if (second === undefined) {
 		return { left: slice(0, first), middle: "", right: slice(first + 1, tokens.length) };
@@ -178,88 +209,236 @@ export function renderFormatSplit(
 	};
 }
 
+type RenderFrame = {
+	tokens: readonly FormatToken[];
+	index: number;
+	end: number;
+	group: GroupToken | undefined;
+	text: string;
+	hasVisibleContent: boolean;
+};
+
 /**
- * Single pass: returns the rendered text plus whether any content variable or
- * nested group in the range produced content (drives group visibility).
+ * Iterative single-pass renderer: handles arbitrarily nested groups without
+ * call-stack recursion while preserving exact conditional visibility rules.
  */
-function renderTokens(
+function renderTokensIterative(
 	tokens: readonly FormatToken[],
 	start: number,
 	end: number,
 	renderVariable: (name: string) => string,
 ): { text: string; hasVisibleContent: boolean } {
-	let text = "";
-	let hasVisibleContent = false;
-	for (let i = start; i < end; i++) {
-		const token = tokens[i];
+	const stack: RenderFrame[] = [
+		{ tokens, index: start, end, group: undefined, text: "", hasVisibleContent: false },
+	];
+
+	while (stack.length > 0) {
+		const frame = stack[stack.length - 1]!;
+		if (frame.index >= frame.end) {
+			stack.pop();
+			if (stack.length === 0) {
+				return { text: frame.text, hasVisibleContent: frame.hasVisibleContent };
+			}
+			const parent = stack[stack.length - 1]!;
+			const group = frame.group!;
+			// A group is dropped iff it has content vars/groups and none rendered.
+			// Text-only groups always show and mark the parent as having visible content.
+			if (!group.hasContent || frame.hasVisibleContent) {
+				parent.text += frame.text;
+				parent.hasVisibleContent = true;
+			}
+			continue;
+		}
+
+		const token = frame.tokens[frame.index++];
 		if (!token || token.kind === "fill") continue;
 		if (token.kind === "text") {
-			text += token.value;
+			frame.text += token.value;
 			continue;
 		}
 		if (token.kind === "var") {
 			const rendered = renderVariable(token.name);
-			text += rendered;
-			if (rendered !== "" && !NON_CONTENT_VARS.has(token.name)) hasVisibleContent = true;
+			frame.text += rendered;
+			if (rendered !== "" && !NON_CONTENT_VARS.has(token.name)) {
+				frame.hasVisibleContent = true;
+			}
 			continue;
 		}
-		const group = renderGroup(token, renderVariable);
-		if (group !== undefined) {
-			text += group;
-			hasVisibleContent = true;
+		if (token.onlySeparators) continue;
+		stack.push({
+			tokens: token.tokens,
+			index: 0,
+			end: token.tokens.length,
+			group: token,
+			text: "",
+			hasVisibleContent: false,
+		});
+	}
+
+	return { text: "", hasVisibleContent: false };
+}
+
+/** One SGR sequence (`\x1b[…m`). */
+const ANSI_ONE_GLOBAL = /\x1b\[[0-9;]*m/g;
+const SGR_STICKY = /\x1b\[[0-9;]*m/y;
+const WS_STICKY = /\s+/y;
+/** An SGR made only of resets: full reset or attribute/colour "off" codes (22–29, 39, 49, 59). */
+const CLOSE_SGR_EXACT = /^\x1b\[(?:(?:0|2[2-9]|39|49|59)(?:;(?:0|2[2-9]|39|49|59))*)?m$/;
+
+const GLYPH_CACHE_LIMIT = 16;
+const glyphListCache = new Map<string, readonly string[]>();
+
+function getSeparatorGlyphs(glyph: string): readonly string[] {
+	const cached = glyphListCache.get(glyph);
+	if (cached) {
+		glyphListCache.delete(glyph);
+		glyphListCache.set(glyph, cached);
+		return cached;
+	}
+	// Always treat the classic pipe as a separator too (custom format text often uses it).
+	const trimmed = glyph.trim();
+	const glyphs =
+		trimmed && trimmed !== "|"
+			? trimmed.length > 1
+				? [trimmed, "|"]
+				: ["|", trimmed]
+			: ["|"];
+	if (glyphListCache.size >= GLYPH_CACHE_LIMIT) {
+		const oldest = glyphListCache.keys().next().value;
+		if (oldest !== undefined) glyphListCache.delete(oldest);
+	}
+	glyphListCache.set(glyph, glyphs);
+	return glyphs;
+}
+
+function matchGlyphAt(text: string, pos: number, glyphs: readonly string[]): number {
+	for (const glyph of glyphs) {
+		if (text.startsWith(glyph, pos)) return pos + glyph.length;
+	}
+	return -1;
+}
+
+function matchWsEnd(text: string, pos: number): number {
+	WS_STICKY.lastIndex = pos;
+	const match = WS_STICKY.exec(text);
+	return match ? WS_STICKY.lastIndex : -1;
+}
+
+function matchSgr(text: string, pos: number): { end: number; isClose: boolean } | undefined {
+	SGR_STICKY.lastIndex = pos;
+	const match = SGR_STICKY.exec(text);
+	if (!match) return undefined;
+	return { end: SGR_STICKY.lastIndex, isClose: CLOSE_SGR_EXACT.test(match[0]) };
+}
+
+function matchSpacedGlyph(
+	text: string,
+	pos: number,
+	glyphs: readonly string[],
+	splitAdjacentBare: boolean,
+): { end: number; wsEnd: number } | undefined {
+	const wsEnd = matchWsEnd(text, pos);
+	if (wsEnd === -1) return undefined;
+	const afterGlyph = matchGlyphAt(text, wsEnd, glyphs);
+	if (afterGlyph === -1) return { end: -1, wsEnd };
+	const trailEnd = matchWsEnd(text, afterGlyph);
+	if (trailEnd === -1) return { end: -1, wsEnd };
+	if (splitAdjacentBare && trailEnd - afterGlyph >= 2) {
+		const nextAfterGlyph = matchGlyphAt(text, trailEnd, glyphs);
+		if (nextAfterGlyph !== -1 && matchWsEnd(text, nextAfterGlyph) !== -1) {
+			return { end: trailEnd - 1, wsEnd };
 		}
 	}
-	return { text, hasVisibleContent };
+	return { end: trailEnd, wsEnd };
+}
+
+type StripToken = { kind: "text" | "sep"; raw: string };
+
+function scanSgrRun(text: string, start: number, wantClose: boolean): number {
+	const len = text.length;
+	let pos = start;
+	while (pos < len && text.charCodeAt(pos) === 0x1b) {
+		const sgr = matchSgr(text, pos);
+		if (!sgr || sgr.isClose !== wantClose) break;
+		pos = sgr.end;
+	}
+	return pos;
+}
+
+function scanEscapeToken(
+	rendered: string,
+	pos: number,
+	glyphs: readonly string[],
+): { token: StripToken; next: number } {
+	const openEnd = scanSgrRun(rendered, pos, false);
+	if (openEnd > pos) {
+		const spaced = matchSpacedGlyph(rendered, openEnd, glyphs, false);
+		if (spaced && spaced.end !== -1) {
+			const closeEnd = scanSgrRun(rendered, spaced.end, true);
+			if (closeEnd > spaced.end) {
+				return {
+					token: { kind: "sep", raw: rendered.slice(pos, closeEnd) },
+					next: closeEnd,
+				};
+			}
+		}
+		return { token: { kind: "text", raw: rendered.slice(pos, openEnd) }, next: openEnd };
+	}
+	const sgr = matchSgr(rendered, pos);
+	const next = sgr ? sgr.end : pos + 1;
+	return { token: { kind: "text", raw: rendered.slice(pos, next) }, next };
+}
+
+function scanPlainEnd(rendered: string, start: number): number {
+	const len = rendered.length;
+	let next = start + 1;
+	while (next < len) {
+		const c = rendered.charCodeAt(next);
+		if (c === 0x1b) break;
+		if ((c <= 0x20 || c === 0xa0 || c >= 0x1680) && matchWsEnd(rendered, next) !== -1) break;
+		next += 1;
+	}
+	return next;
 }
 
 /**
- * A group is dropped iff it has content vars/groups and none of them rendered,
- * or it holds nothing but `$sep` and whitespace. Text-only groups always show.
- * Returns `undefined` when the group is dropped.
+ * Single-pass linear O(N) tokenizer for bare and ANSI-wrapped separator units.
+ *
+ * ANSI only belongs to a separator unit as an open…close pair (e.g. `\x1b[2m › \x1b[22;39m`):
+ * a literal ` | ` between two styled segments sits between the left segment's reset and
+ * the right segment's opener, so removing either SGR would recolour a neighbouring segment.
  */
-function renderGroup(
-	group: GroupToken,
-	renderVariable: (name: string) => string,
-): string | undefined {
-	if (group.onlySeparators) return undefined;
-	const inner = renderTokens(group.tokens, 0, group.tokens.length, renderVariable);
-	if (group.hasContent && !inner.hasVisibleContent) return undefined;
-	return inner.text;
-}
+function tokenizeSeparators(rendered: string, glyphs: readonly string[]): StripToken[] {
+	const tokens: StripToken[] = [];
+	const len = rendered.length;
+	let pos = 0;
 
-/** One optional SGR sequence (`\x1b[…m`). */
-const ANSI_ONE_SRC = "\u001b\\[[0-9;]*m";
-const ANSI_ONE_GLOBAL = new RegExp(ANSI_ONE_SRC, "g");
-/** An SGR made only of resets: full reset or attribute/colour "off" codes (22–29, 39, 49, 59). */
-const ANSI_CLOSE_SRC = "\x1b\\[(?:(?:0|2[2-9]|39|49|59)(?:;(?:0|2[2-9]|39|49|59))*)?m";
-/** Any other SGR: it switches something on. */
-const ANSI_OPEN_SRC = `(?!${ANSI_CLOSE_SRC})${ANSI_ONE_SRC}`;
+	while (pos < len) {
+		if (rendered.charCodeAt(pos) === 0x1b) {
+			const scanned = scanEscapeToken(rendered, pos, glyphs);
+			tokens.push(scanned.token);
+			pos = scanned.next;
+			continue;
+		}
 
-type SeparatorPatterns = { consecutive: RegExp; leading: RegExp; trailing: RegExp };
-const separatorPatternCache = new Map<string, SeparatorPatterns | undefined>();
+		const spaced = matchSpacedGlyph(rendered, pos, glyphs, true);
+		if (spaced) {
+			if (spaced.end !== -1) {
+				tokens.push({ kind: "sep", raw: rendered.slice(pos, spaced.end) });
+				pos = spaced.end;
+			} else {
+				tokens.push({ kind: "text", raw: rendered.slice(pos, spaced.wsEnd) });
+				pos = spaced.wsEnd;
+			}
+			continue;
+		}
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+		const next = scanPlainEnd(rendered, pos);
+		tokens.push({ kind: "text", raw: rendered.slice(pos, next) });
+		pos = next;
+	}
 
-function separatorPatterns(glyph: string): SeparatorPatterns | undefined {
-	if (separatorPatternCache.has(glyph)) return separatorPatternCache.get(glyph);
-	// Always treat the classic pipe as a separator too (custom format text often uses it).
-	const glyphs = [...new Set(["|", glyph.trim()].filter(Boolean))].map(escapeRegExp);
-	const spacedGlyph = `\\s+(?:${glyphs.join("|")})\\s+`;
-	// One separator unit: the bare spaced glyph, or the glyph wrapped by its own
-	// style (opening codes before, reset codes after, as `renderStyle(..., " › ")`
-	// emits). ANSI only belongs to the unit as that open…close pair: a literal
-	// ` | ` typed between two segments sits between the left segment's reset and
-	// the right segment's opening code, and removing either recolours a segment.
-	const unit = `(?:(?:${ANSI_OPEN_SRC})+${spacedGlyph}(?:${ANSI_CLOSE_SRC})+|${spacedGlyph})`;
-	const patterns = {
-		consecutive: new RegExp(`(${unit})(?:${unit})+`, "g"),
-		leading: new RegExp(`^(?:${unit})+`),
-		trailing: new RegExp(`(?:${unit})+$`),
-	};
-	separatorPatternCache.set(glyph, patterns);
-	return patterns;
+	return tokens;
 }
 
 /**
@@ -271,17 +450,32 @@ function separatorPatterns(glyph: string): SeparatorPatterns | undefined {
  *
  * `separatorGlyph` is the active `$sep` glyph (e.g. `›`); `|` is always recognized.
  */
+function isOuterTrimmable(token: StripToken): boolean {
+	return token.kind === "sep" || (token.kind === "text" && token.raw.trim() === "");
+}
+
 export function stripOrphanSeparators(rendered: string, separatorGlyph = "|"): string {
 	if (!rendered) return rendered;
-	let result = rendered;
-	const patterns = separatorPatterns(separatorGlyph);
-	if (patterns) {
-		// Collapse consecutive separator units, keeping the first (preserves themed color).
-		result = result
-			.replace(patterns.consecutive, "$1")
-			.replace(patterns.leading, "")
-			.replace(patterns.trailing, "");
+	const tokens = tokenizeSeparators(rendered, getSeparatorGlyphs(separatorGlyph));
+
+	let start = 0;
+	while (start < tokens.length && isOuterTrimmable(tokens[start]!)) start += 1;
+	let end = tokens.length;
+	while (end > start && isOuterTrimmable(tokens[end - 1]!)) end -= 1;
+
+	let result = "";
+	let prevWasSep = false;
+	for (let i = start; i < end; i++) {
+		const token = tokens[i]!;
+		if (token.kind === "sep") {
+			if (prevWasSep) continue;
+			prevWasSep = true;
+		} else {
+			prevWasSep = false;
+		}
+		result += token.raw;
 	}
+
 	// Strip leading / trailing plain whitespace left by empty groups.
 	result = result.trim();
 	// Pure ANSI (or empty) leftovers are not useful content.
