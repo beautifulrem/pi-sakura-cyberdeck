@@ -2665,7 +2665,7 @@ describe("Test/Pack Hygiene, Non-Interference & Structural Invariants Edges", ()
 		assert.equal(getActiveSandboxCount(), 0);
 	});
 
-	test("npm run pack:check tarball manifest excludes all dev/E2E/agent files, enforces zero deps, leaves zero .tgz, and extensions/**/*.ts has zero AST value/type import cycles", () => {
+	test("npm run pack:check tarball manifest excludes all dev/test files, enforces zero deps, leaves zero .tgz, and extensions/**/*.ts has zero AST value/type import cycles", () => {
 		const tgzBefore = readdirSync(REPO_ROOT).filter((f) => f.endsWith(".tgz"));
 
 		// Part A: npm run pack:check tarball hygiene

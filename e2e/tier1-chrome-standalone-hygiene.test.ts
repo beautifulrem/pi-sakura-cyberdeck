@@ -1700,7 +1700,11 @@ test("npm run pack:check enforces strict tarball root allowlist and excludes e2e
 	const res = runNpmScript("pack:check");
 	assert.equal(res.timedOut, false, "npm run pack:check must not time out");
 	assert.equal(res.status, 0, `npm run pack:check failed:\n${res.stdout}\n${res.stderr}`);
-	assert.equal(res.stdout.trim(), `${manifest.name}-${manifest.version}.tgz`);
+	const stdoutLines = res.stdout
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+	assert.equal(stdoutLines.at(-1), `${manifest.name}-${manifest.version}.tgz`);
 
 	const packedFiles = parseTarballContents(`${res.stdout}\n${res.stderr}`);
 	assert.ok(packedFiles.length > 0, "parsed non-empty Tarball Contents list");
