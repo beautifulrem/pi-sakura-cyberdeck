@@ -913,7 +913,7 @@ test("interactive /sakura-changelog tour (full, version-filtered, narrow, wheel,
 			const page0 = modal.render(80);
 			assertLinesWithinWidth(page0, 80, "W9 changelog page0");
 			assertNoNaNInAnsi(page0, "W9 changelog page0");
-			assert.ok(stripAnsi(page0.join("\n")).includes("✿ 1.5.3"));
+			assert.ok(stripAnsi(page0.join("\n")).includes(`✿ ${loadPackManifest().version}`));
 			assert.match(stripAnsi(page0.at(-1) ?? ""), /1-\d+\/\d+ · ↑↓ j\/k scroll/);
 
 			const down = modal.sendMouse({
