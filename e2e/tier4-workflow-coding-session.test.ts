@@ -136,8 +136,8 @@ test("full streaming coding session across all 5 extensions with git/package pro
 
 		const userMsg = driver.createUserMessage("Refactor src/app.ts and run tests", { messageId: "w1-u1" });
 		const userLines = userMsg.render(80);
-		assert.match(stripAnsi(userLines[0] ?? ""), /^─{80}$/);
-		assert.match(stripAnsi(userLines.at(-1) ?? ""), /^─{80}$/);
+		assert.match(stripAnsi(userLines[0] ?? ""), /^─{79}$/);
+		assert.match(stripAnsi(userLines.at(-1) ?? ""), /^─{79}$/);
 		const userBody = userLines.find((l) => stripAnsi(l).includes("Refactor src/app.ts"));
 		assert.ok(userBody && stripAnsi(userBody).startsWith("│ "), `expected user rail, got ${JSON.stringify(userBody)}`);
 		assertNoHostileControls(userLines, { allowOsc133: true, label: "W1 userMsg" });

@@ -1035,7 +1035,10 @@ test("UserMessageComponent preserves OSC 133 markers with rail, and ToolExecutio
 			}
 		}
 		const userPlain = userLines.map(stripAnsi);
-		assert.ok(userPlain.includes("─".repeat(80)), "user message includes 80-col hairline rules");
+		assert.ok(
+			userPlain.includes("─".repeat(79)),
+			"user message hairline reserves 1 col for default fullscreen auto scrollbar",
+		);
 		assert.ok(
 			userPlain.some((line) => line.startsWith("│ ") && line.includes("Refactor footer caching cleanly")),
 			"user message body row starts with │ rail",
@@ -1093,11 +1096,12 @@ test("UserMessageComponent preserves OSC 133 markers with rail, and ToolExecutio
 		assert.equal(completeLines[0], "", "line 0 is leading blank spacing row");
 		const completePlain = completeLines.map(stripAnsi);
 		const topFrame = completePlain[1]!;
+		assert.equal(topFrame.length, 79, "tool card reserves 1 col for default fullscreen auto scrollbar");
 		assert.ok(topFrame.startsWith("╭─") && topFrame.endsWith("╮"), `top frame: ${topFrame}`);
 		assert.ok(topFrame.includes("✓ EDIT FILE"), `complete title: ${topFrame}`);
 		assert.ok(topFrame.includes("+2") && topFrame.includes("−1"), `diff stats +2 −1: ${topFrame}`);
 		assert.ok(topFrame.includes("COMPLETE"), `complete badge: ${topFrame}`);
-		assert.match(completePlain[completePlain.length - 1]!, /^╰─+╯$/, "bottom rounded frame");
+		assert.match(completePlain[completePlain.length - 1]!, /^╰─{77}╯$/, "bottom rounded frame aligned to 79 cols");
 
 		const bodyRows = completePlain.slice(2, -1);
 		assert.ok(bodyRows.length > 0);

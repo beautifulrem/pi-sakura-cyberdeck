@@ -7,7 +7,17 @@ import {
 	UserMessageComponent,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Container, getCapabilities, setCapabilities, Text, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	Container,
+	getCapabilities,
+	ScrollView,
+	setCapabilities,
+	type Terminal,
+	Text,
+	TuiAltScreen,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import { getColorMode, setColorMode } from "../extensions/shared/color";
 import { renderStyleForSource, safeThemeFg } from "../extensions/zentui/style";
 import { renderSakuraFrameGradient } from "../extensions/zentui/gradient";
@@ -214,6 +224,7 @@ test("semantic chrome follows theme changes and pack colors honor NO_COLOR", () 
 		const first = failed.render(60);
 		assert.equal(first[1], renderSakuraFrameGradient(frameTop("× BASH · FAILED", 60)));
 		assert.ok(first[2]!.startsWith(activeTheme.fg("error", "┃ ")));
+		assert.ok(first[2]!.endsWith("\x1b[38;2;159;211;242m│\x1b[39m"), "right rail matches sky-blue right corner");
 		activeTheme = new Theme({ error: "#030201", accent: "#221133", borderMuted: "#443355", muted: "#778899", text: "#ffffff", thinkingXhigh: "#998877" } as never, { selectedBg: "#111111" } as never, "truecolor");
 		const repainted = failed.render(60);
 		assert.notEqual(repainted, first, "theme changes invalidate settled chrome");
@@ -653,3 +664,207 @@ test("selector-border WeakMap frame cache preserves array reference identity and
 		assert.deepEqual(selector.render(bad), [], `selector w=${String(bad)}`);
 	}
 });
+
+function withCustomChrome(getRightInset: () => number, run: () => void): void {
+	for (const cleanup of cleanups.reverse()) cleanup();
+	cleanups = [];
+	const customCleanups = [
+		installToolExecutionStyle(() => activeTheme, getRightInset),
+		installUserMessageStyle(() => activeTheme, () => config, getRightInset),
+	];
+	try {
+		run();
+	} finally {
+		for (const cleanup of customCleanups.reverse()) cleanup();
+		cleanups = [
+			installToolExecutionStyle(() => activeTheme),
+			installUserMessageStyle(() => activeTheme, () => config),
+		];
+	}
+}
+
+function makeFakeTerminal(columns: number, rows: number): Terminal {
+	return {
+		columns,
+		rows,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write() {},
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+		setProgramStatus() {},
+	};
+}
+
+test("tool and user cards honor getRightInset, align mouse hit-testing, clamp at MIN_WIDTH, and invalidate cache", () => {
+	let inset: unknown = 1;
+	let shouldThrow = false;
+	withCustomChrome(
+		() => {
+			if (shouldThrow) throw new Error("inset boom");
+			return inset as number;
+		},
+		() => {
+			const tool = makeTool({ body: Array.from({ length: 30 }, (_, i) => `row ${i}`).join("\n") });
+			finish(tool, false);
+			const user = new UserMessageComponent("aligned user message");
+
+			const width = 60;
+			const toolInset = tool.render(width);
+			const userInset = user.render(width);
+			assert.equal(visibleWidth(toolInset[1]!), 59, "tool top border reserves 1 column");
+			assert.match(strip(toolInset[1]!), /^╭─ ✓ READ FILE · COMPLETE ─+╮$/);
+			assert.equal(visibleWidth(toolInset.at(-1)!), 59, "tool bottom border reserves 1 column");
+			assert.match(strip(toolInset.at(-1)!), /^╰─+╯$/);
+			for (let i = 2; i < toolInset.length - 1; i++) {
+				assert.equal(visibleWidth(toolInset[i]!), 59, `tool body row ${i} reserves 1 column`);
+				assert.ok(strip(toolInset[i]!).endsWith("│"), `tool body row ${i} ends with right rail`);
+			}
+			assert.equal(strip(userInset[0]!), "─".repeat(59), "user top border aligns with tool card");
+			assert.equal(strip(userInset.at(-1)!), "─".repeat(59), "user bottom border aligns with tool card");
+			for (const line of userInset) assert.ok(visibleWidth(line) <= 59);
+
+			// Cache identity holds while inset is unchanged, and invalidates immediately when inset changes.
+			assert.equal(tool.render(width), toolInset);
+			assert.equal(user.render(width), userInset);
+
+			// Mouse hit-testing uses layout width (60), rejects right rail (58) and scrollbar gutter (59), accepts body.
+			const bodyRow = toolInset.findIndex((line) => strip(line).includes("row 3"));
+			assert.ok(bodyRow > 1);
+			const clickAt = (x: number, y: number) => ({
+				type: "click" as const,
+				button: "left" as const,
+				x,
+				y,
+				screenX: x,
+				screenY: y,
+				width,
+				height: toolInset.length,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			const state = tool as unknown as { expanded: boolean };
+			assert.equal(tool.handleMouse(clickAt(58, bodyRow)), undefined, "right rail column is inert");
+			assert.equal(tool.handleMouse(clickAt(59, bodyRow)), undefined, "scrollbar gutter column is inert");
+			assert.equal(state.expanded, false);
+			assert.ok(tool.handleMouse(clickAt(10, bodyRow)), "body click toggles expansion under right inset");
+			assert.equal(state.expanded, true);
+
+			// Narrow MIN_WIDTH clamping: inset must not push card below MIN_WIDTH.
+			const minTool = makeTool({ body: "tiny" });
+			finish(minTool, false);
+			assert.equal(visibleWidth(minTool.render(12)[1]!), 12, "tool clamps inset at MIN_WIDTH=12");
+			assert.equal(strip(user.render(8)[0]!), "─".repeat(8), "user clamps inset at MIN_WIDTH=8");
+
+			// Switching inset 1 -> 0 invalidates cached renders at the exact same width.
+			inset = 0;
+			const toolFull = tool.render(width);
+			const userFull = user.render(width);
+			assert.notEqual(toolFull, toolInset);
+			assert.notEqual(userFull, userInset);
+			assert.equal(visibleWidth(toolFull[1]!), 60);
+			assert.equal(strip(userFull[0]!), "─".repeat(60));
+
+			// Invalid / throwing inset getters fall back safely to 0.
+			for (const bad of [-2, Number.NaN, Number.POSITIVE_INFINITY, "1"]) {
+				inset = bad;
+				assert.equal(visibleWidth(minTool.render(40)[1]!), 40);
+			}
+			shouldThrow = true;
+			assert.equal(visibleWidth(minTool.render(40)[1]!), 40);
+		},
+	);
+});
+
+test("real TuiAltScreen + ScrollView auto scrollbar never overwrites tool card right borders", () => {
+	const width = 60;
+	const height = 14;
+	let inset = 1;
+	withCustomChrome(
+		() => inset,
+		() => {
+			const doc = new Container();
+			doc.addChild(new Text(Array.from({ length: 12 }, (_, i) => `history line ${i + 1}`).join("\n"), 0, 0));
+			const user = new UserMessageComponent("Run search");
+			const tool = makeTool({
+				name: "web_search",
+				body: "query 1\nquery 2\n2/2 queries",
+			});
+			finish(tool, false);
+			doc.addChild(user);
+			doc.addChild(tool);
+			doc.addChild(new Text("after card", 0, 0));
+
+			const scrollView = new ScrollView(doc, {
+				follow: "end",
+				primary: true,
+				scrollbar: "auto",
+			});
+			const tui = new TuiAltScreen(makeFakeTerminal(width, height), false);
+			tui.setLayoutRoot(scrollView);
+			try {
+				tui.start();
+				// Initial render measures overflow; scroll up 1 row so transient auto scrollbar paints on col W - 1.
+				tui.renderNow();
+				scrollView.scrollBy(-1);
+				tui.renderNow();
+				assert.equal(scrollView.isScrollbarVisible, true, "transient auto scrollbar is visible");
+
+				const autoScreen = tui.getScreenLines().map(strip);
+				const userHairlines = autoScreen.filter((line) => line.startsWith("─".repeat(width - 1)));
+				assert.equal(userHairlines.length, 2, `both user message hairlines align to col ${width - 2}`);
+				for (const rule of userHairlines) {
+					assert.match(rule[width - 1]!, /^[│┃█]$/, `scrollbar painted at col ${width - 1}: ${JSON.stringify(rule)}`);
+				}
+				const topRow = autoScreen.find((line) => line.startsWith("╭─"));
+				const bottomRow = autoScreen.find((line) => line.startsWith("╰─"));
+				assert.ok(topRow, `expected top border on screen:\n${autoScreen.join("\n")}`);
+				assert.ok(bottomRow, `expected bottom border on screen:\n${autoScreen.join("\n")}`);
+				assert.equal(visibleWidth(topRow), width);
+				assert.equal(topRow[width - 2], "╮", `right top corner intact at col ${width - 2}: ${JSON.stringify(topRow)}`);
+				assert.match(topRow[width - 1]!, /^[│┃█]$/, `scrollbar painted at col ${width - 1}: ${JSON.stringify(topRow)}`);
+				assert.equal(visibleWidth(bottomRow), width);
+				assert.equal(bottomRow[width - 2], "╯", `right bottom corner intact at col ${width - 2}: ${JSON.stringify(bottomRow)}`);
+				assert.match(bottomRow[width - 1]!, /^[│┃█]$/, `scrollbar painted at col ${width - 1}: ${JSON.stringify(bottomRow)}`);
+
+				const topIdx = autoScreen.indexOf(topRow);
+				const bottomIdx = autoScreen.indexOf(bottomRow);
+				assert.ok(bottomIdx > topIdx + 1);
+				for (let row = topIdx + 1; row < bottomIdx; row++) {
+					const line = autoScreen[row]!;
+					assert.equal(visibleWidth(line), width);
+					assert.ok(line.startsWith("┃ "), `body row ${row} keeps left rail: ${JSON.stringify(line)}`);
+					assert.equal(line[width - 2], "│", `body row ${row} keeps right border at col ${width - 2}: ${JSON.stringify(line)}`);
+					assert.match(line[width - 1]!, /^[│┃█]$/, `body row ${row} keeps scrollbar at col ${width - 1}: ${JSON.stringify(line)}`);
+				}
+
+				// Switching to Pi's "always" scrollbar (inset = 0) produces the exact same frame geometry.
+				inset = 0;
+				scrollView.setScrollbar("always");
+				tui.invalidate();
+				tui.renderNow();
+				const alwaysScreen = tui.getScreenLines().map(strip);
+				const alwaysTop = alwaysScreen.find((line) => line.startsWith("╭─"));
+				const alwaysBottom = alwaysScreen.find((line) => line.startsWith("╰─"));
+				assert.ok(alwaysTop && alwaysBottom);
+				assert.equal(alwaysTop[width - 2], "╮");
+				assert.match(alwaysTop[width - 1]!, /^[│┃█]$/);
+				assert.equal(alwaysBottom[width - 2], "╯");
+				assert.match(alwaysBottom[width - 1]!, /^[│┃█]$/);
+			} finally {
+				scrollView.setScrollbar("hidden");
+				tui.stop({ preserveScreen: true });
+			}
+		},
+	);
+});
+

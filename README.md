@@ -18,7 +18,7 @@ Then pick the theme in `/settings` → **sakura-macaron** and restart Pi once. D
   <sub>Real Pi 1.5.2 session rendered by this pack (scripted demo model; GohuFont uni14 Nerd Font Mono).</sub>
 </p>
 
-**v1.5.4** — full Pi 1.7.0 compatibility, identity-preserving render caches, async non-blocking probes, atomic config persistence and broad robustness hardening. See [what changed](#154).
+**v1.5.5** — linear sakura→sky frame gradients, fullscreen `auto` scrollbar clearance so tool card right borders stay intact, and updated preview screenshots. See [what changed](#155).
 
 ## What’s inside
 
@@ -147,9 +147,9 @@ Restart Pi after updating. Pi **>= 1.5.0** shows what changed under **Extension 
 Pi does not push package updates automatically. Users who pinned a version, tag or commit must explicitly select the new version:
 
 ```bash
-pi install npm:pi-sakura-cyberdeck@1.5.4
+pi install npm:pi-sakura-cyberdeck@1.5.5
 # or
-pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.4
+pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.5
 ```
 
 Notes for 1.2.0:
@@ -175,7 +175,7 @@ Or start with `pi --tui-mode fullscreen`. Pack styling (editor chrome, footer, s
 
 ### Load only some pieces
 
-Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.4`); changing it installs a different package rather than filtering the one you have.
+Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.5`); changing it installs a different package rather than filtering the one you have.
 
 ```jsonc
 {
@@ -239,22 +239,19 @@ Avoid stacking with `pi-zentui`, `pi-powerline-footer`, stock `pi-claude-shimmer
 
 Full history: [CHANGELOG.md](CHANGELOG.md) (also available in Pi via `/sakura-changelog`).
 
-### 1.5.4
+### 1.5.5
 
-- Full Pi 1.7.0 support: `readonly string[]` render contract and `Container` identity caching,
-  lowercase `SettingsList` hints in `/zentui`, mouse and keybinding controls for `/zentui` and
-  `/sakura-changelog`, and lazy `getAgentDir()` resolution for `--agent-dir`.
-- Performance: identity-preserving frame caches for the footer, editor and selector borders; scalar
-  RGB-to-256 conversion with LRU gradient/style caching and SGR coalescing; non-blocking async git,
-  runtime and package-version probes with `AbortSignal`; iterative `footer-format` parsing and
-  linear `thinking-trail` fence scanning (fixing CRLF fences).
-- Robustness: atomic symlink- and size-guarded config saves, immediate mid-session `/theme` updates,
-  BiDi/SGR sanitization for extension statuses, `.unref()` across all timers, and standalone
-  extension hardening across `claude-shimmer`, `matrix`, `header` and `changelog`.
+- Linear sakura→sky frame gradients: `renderSakuraFrameGradient` now runs linearly from sakura
+  pink (`#F2A7C6`) on the left to sky blue (`#9FD3F2`) on the right (matching the editor and header),
+  and tool card right rails (`│`) use sky blue so `╮`, `│` and `╯` connect seamlessly.
+- Fullscreen `auto` scrollbar clearance: tool cards and user message hairlines now reserve 1
+  right-edge column under Pi's fullscreen `auto` scrollbar mode so the scrollbar no longer overwrites
+  card right borders, while keeping `"always"`, `"hidden"` and `regular` mode untouched.
+- Updated README and social preview screenshots to match the linear borders and sky-blue right rails.
 
 ### Earlier versions
 
-See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.3.
+See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.4.
 
 ## Development
 

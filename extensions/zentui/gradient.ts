@@ -153,20 +153,11 @@ export function renderSakuraGradient(text: string, phase = 0): string {
 }
 
 /**
- * Box-frame gradient: sakura at BOTH ends, macaron spectrum through the middle.
- * Avoids the linear L→R look where the right corner jumps to sky cyan.
+ * Box-frame gradient: linear sakura pink (#F2A7C6) on the left → sky blue (#9FD3F2) on the right,
+ * matching the editor and header gradients.
  */
 export function renderSakuraFrameGradient(text: string): string {
-	if (!text || getColorMode() === "none") return text;
-	const cacheKey = `\0frame\0${text}`;
-	const cached = cacheGet(cacheKey);
-	if (cached !== undefined) return cached;
-	// 0 → 1 → 0 so left/right corners share sakura pink.
-	const rendered = paintPositions(text, (pos) =>
-		sampleSakuraGradient(pos <= 0.5 ? pos * 2 : (1 - pos) * 2),
-	);
-	cacheSet(cacheKey, rendered);
-	return rendered;
+	return renderSakuraGradient(text);
 }
 
 /** Context fill palettes — stay macaron, shift with severity. */

@@ -1171,7 +1171,7 @@ describe("Editor Chrome, Transcript Chrome & Live Streaming Context Edges", () =
 			// Stock fallback boundaries
 			assert.equal(stripAnsi(editor.render(2).join("\n")).includes("│ "), false);
 			assert.notEqual(stripAnsi(userMsg.render(7)[0] ?? ""), "─".repeat(7));
-			assert.equal(stripAnsi(userMsg.render(12)[0] ?? ""), "─".repeat(12));
+			assert.equal(stripAnsi(userMsg.render(12)[0] ?? ""), "─".repeat(11));
 			assert.equal(stripAnsi(bashTool.render(11).join("\n")).includes("╭─"), false);
 			assert.ok(stripAnsi(bashTool.render(24).join("\n")).includes("╭─"));
 		} finally {

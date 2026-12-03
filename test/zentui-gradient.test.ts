@@ -138,3 +138,20 @@ test("renderSakuraGradient cache namespace never collides with open or frame gra
 	assert.ok(linOpenKey.endsWith("\x1b[0m"));
 	assert.ok(linFrameKey.endsWith("\x1b[0m"));
 });
+
+test("renderSakuraFrameGradient runs linearly from sakura pink on the left to sky blue on the right", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+
+	const frame = renderSakuraFrameGradient("─".repeat(80));
+	assert.equal(frame, renderSakuraGradient("─".repeat(80)));
+	const rgbs = Array.from(frame.matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/g), (m) => [
+		Number(m[1]),
+		Number(m[2]),
+		Number(m[3]),
+	]);
+	assert.ok(rgbs.length >= 5);
+	assert.deepEqual(rgbs[0], [242, 167, 198], "left end starts at sakura pink #F2A7C6");
+	assert.deepEqual(rgbs.at(-1), [159, 211, 242], "right end finishes at sky blue #9FD3F2");
+});

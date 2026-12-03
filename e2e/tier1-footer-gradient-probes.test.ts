@@ -666,7 +666,7 @@ test("narrow widths, CJK paths, right-only footerFormat, and dual-side extension
 // Feature F8 — Gradient & Starship Style Rendering (5 tests)
 // ---------------------------------------------------------------------------
 
-test("Sakura gradient renders multi-stop truecolor transitions across footer cwd and symmetrical editor borders with coalesced ANSI", async () => {
+test("Sakura gradient renders multi-stop truecolor transitions across footer cwd and linear frame borders with coalesced ANSI", async () => {
 	const sandbox = createTempSandbox("e2e-f8-gradient-");
 	let driver: PiHostDriver | undefined;
 	try {
@@ -735,21 +735,20 @@ test("Sakura gradient renders multi-stop truecolor transitions across footer cwd
 
 		const selector = driver.createSelector("model", { bordered: true });
 		const selectorTopBorder = selector.render(80)[0]!;
-		assertTruecolorOnly([selectorTopBorder], "F8-T1 selector symmetrical border");
-		assertSgrBalancedOrReset(selectorTopBorder, "F8-T1 selector symmetrical border");
-		const symRgbs = extractTruecolorFg(selectorTopBorder);
-		assert.ok(symRgbs.length >= 5, "selector top border has multi-stop symmetrical gradient");
-		assert.deepEqual(symRgbs[0], [242, 167, 198], "symmetrical border starts with Sakura pink #F2A7C6");
-		assert.deepEqual(symRgbs[symRgbs.length - 1], [242, 167, 198], "symmetrical border ends back at Sakura pink #F2A7C6");
-		const midRgb = symRgbs[Math.floor(symRgbs.length / 2)]!;
-		assert.ok(
-			Math.abs(midRgb[0] - 159) <= 20 && Math.abs(midRgb[1] - 211) <= 20 && Math.abs(midRgb[2] - 242) <= 20,
-			`symmetrical border center reaches Sky (#9FD3F2), got rgb(${midRgb.join(",")})`,
+		assertTruecolorOnly([selectorTopBorder], "F8-T1 selector border");
+		assertSgrBalancedOrReset(selectorTopBorder, "F8-T1 selector border");
+		const frameRgbs = extractTruecolorFg(selectorTopBorder);
+		assert.ok(frameRgbs.length >= 5, "selector top border has multi-stop linear gradient");
+		assert.deepEqual(frameRgbs[0], [242, 167, 198], "selector border starts with Sakura pink #F2A7C6");
+		assert.deepEqual(
+			frameRgbs[frameRgbs.length - 1],
+			[159, 211, 242],
+			"selector border finishes at Sky #9FD3F2",
 		);
 		assert.doesNotMatch(
 			selectorTopBorder,
 			/(\x1b\[38;2;\d+;\d+;\d+m)─(?:\x1b\[(?:0|39)m)?\1/,
-			"coalesces consecutive identical truecolor sequences across adjacent ─ cells on symmetrical border",
+			"coalesces consecutive identical truecolor sequences across adjacent ─ cells on selector border",
 		);
 	} finally {
 		await driver?.dispose();
