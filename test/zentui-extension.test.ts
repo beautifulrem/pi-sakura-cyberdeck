@@ -769,5 +769,107 @@ test("fullscreen auto scrollbar reserves 1 column for transcript cards and track
 	assert.equal(topWidth(tool.render(60), 1), 60, "throwing getSettings without activeTui fails safe to 0 inset");
 });
 
+test("footer applies Pi compaction.modelOverrides reserveTokens live and invalidates cache on settings or model change", async (t) => {
+	const { initTheme } = await import("@earendil-works/pi-coding-agent");
+	initTheme("dark");
+	let currentSettings: Record<string, unknown> = {
+		compaction: {
+			enabled: true,
+			reserveTokens: 32_768,
+			modelOverrides: {
+				"google/gemini-2.5-pro": { reserveTokens: 648_576, keepRecentTokens: 40_000 },
+				"google/gemma-4-31b-it": { reserveTokens: 82_144, keepRecentTokens: 24_000 },
+			},
+		},
+	};
+	let throwSettings = false;
+	const { emit } = await setup(() => {
+		if (throwSettings) throw new Error("settings unavailable");
+		return currentSettings;
+	});
+
+	writeFileSync(
+		configFile,
+		JSON.stringify({
+			contextStyle: "text+gauge",
+			footerFormat: "$context",
+			icons: { mode: "ascii" },
+		}),
+	);
+	t.after(() => writeFileSync(configFile, "{}"));
+
+	const session = makeCtx(t);
+	let activeModel = { provider: "google", id: "gemini-2.5-pro", contextWindow: 1_048_576 };
+	let activeUsage = {
+		tokens: 380_000,
+		contextWindow: 1_048_576,
+		percent: (380_000 / 1_048_576) * 100,
+	};
+	Object.defineProperty(session.ctx, "model", {
+		get: () => activeModel,
+		configurable: true,
+	});
+	session.ctx.getContextUsage = () => activeUsage;
+
+	let footerComponent: { render(width: number): string[]; dispose?(): void } | undefined;
+	const theme = session.ctx.ui.theme;
+	session.ctx.ui.setFooter = (factory) => {
+		footerComponent = factory?.(
+			{ mode: "fullscreen", requestRender() {}, invalidate() {} } as never,
+			theme,
+			{
+				getGitBranch: () => null,
+				getExtensionStatuses: () => new Map(),
+				onBranchChange: () => () => {},
+			},
+		);
+	};
+	t.after(() => emit("session_shutdown", {}, session.ctx));
+
+	await emit("session_start", {}, session.ctx);
+	assert.ok(footerComponent, "footer installed");
+
+	// 1. 1M model capped to 400k via compaction.modelOverrides: 380k/400k = 95%/400k, cached across renders.
+	const frame1 = footerComponent.render(80);
+	assert.equal(stripVTControlCharacters(frame1[0] ?? "").trim(), "[##########] 95%/400k");
+	assert.equal(footerComponent.render(80), frame1, "identical render hits static frame cache");
+
+	// 2. Disabling auto-compaction mid-session invalidates cache and restores raw 1.0M window.
+	currentSettings = {
+		compaction: {
+			enabled: false,
+			reserveTokens: 32_768,
+			modelOverrides: {
+				"google/gemini-2.5-pro": { reserveTokens: 648_576 },
+			},
+		},
+	};
+	const frame2 = footerComponent.render(80);
+	assert.notEqual(frame2, frame1, "compaction.enabled toggle invalidates footer cache");
+	assert.equal(stripVTControlCharacters(frame2[0] ?? "").trim(), "[####------] 36%/1.0M");
+
+	// 3. Re-enabling and switching models picks up the new model's override (262,144 - 82,144 = 180k).
+	currentSettings = {
+		compaction: {
+			enabled: true,
+			reserveTokens: 32_768,
+			modelOverrides: {
+				"google/gemini-2.5-pro": { reserveTokens: 648_576 },
+				"google/gemma-4-31b-it": { reserveTokens: 82_144 },
+			},
+		},
+	};
+	activeModel = { provider: "google", id: "gemma-4-31b-it", contextWindow: 262_144 };
+	activeUsage = { tokens: 90_000, contextWindow: 262_144, percent: (90_000 / 262_144) * 100 };
+	await emit("model_select", {}, session.ctx);
+	const frame3 = footerComponent.render(80);
+	assert.equal(stripVTControlCharacters(frame3[0] ?? "").trim(), "[#####-----] 50%/180k");
+
+	// 4. Throwing getSettings() fails safe to the raw model context window.
+	throwSettings = true;
+	const frame4 = footerComponent.render(80);
+	assert.equal(stripVTControlCharacters(frame4[0] ?? "").trim(), "[###-------] 34%/262k");
+});
+
 
 

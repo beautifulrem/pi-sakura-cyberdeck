@@ -37,7 +37,10 @@ import {
 	type UiFeaturesConfig,
 } from "./config";
 import { installFooter } from "./footer";
-import { invalidateSessionCaches } from "./format";
+import {
+	invalidateSessionCaches,
+	resolveConfiguredCompactionReserveTokens,
+} from "./format";
 import { emptyGitStatus, readGitStatus } from "./git";
 import { LiveContextController } from "./live-context";
 import { readPackageVersionResult } from "./package-version";
@@ -139,6 +142,18 @@ function transcriptRightInset(pi: ExtensionAPI, tui: ActiveTuiLike | undefined):
 
 	const scrollbar = settings?.fullscreenScrollbar;
 	return scrollbar === "always" || scrollbar === "hidden" ? 0 : 1;
+}
+
+function configuredCompactionReserveTokens(
+	pi: ExtensionAPI,
+	model: ExtensionContext["model"],
+): number | undefined {
+	if (typeof (pi as { getSettings?: unknown }).getSettings !== "function") return undefined;
+	try {
+		return resolveConfiguredCompactionReserveTokens(pi.getSettings(), model);
+	} catch {
+		return undefined;
+	}
 }
 
 export default function (pi: ExtensionAPI) {
@@ -506,6 +521,7 @@ export default function (pi: ExtensionAPI) {
 				getActiveExtensionStatuses = fn ?? (() => new Map());
 			},
 			getLiveContext: () => liveContext.get(),
+			getCompactionReserveTokens: (model) => configuredCompactionReserveTokens(pi, model),
 			onMount: (tui) => {
 				activeTui = tui;
 			},

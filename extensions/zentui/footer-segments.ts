@@ -19,6 +19,8 @@ import {
 	formatUsernameHostLabel,
 	getCachedContextUsage,
 	getUsageTotals,
+	resolveContextPercent,
+	resolveEffectiveContextWindow,
 	type UsageTotals,
 } from "./format";
 import { renderSakuraGradient } from "./gradient";
@@ -44,6 +46,8 @@ export type FooterRenderInput = {
 	/** Pre-fetched memoized context usage from cache-key check (avoids double lookup on miss). */
 	contextUsage?: ReturnType<ExtensionContext["getContextUsage"]>;
 	hasContextUsage?: boolean;
+	/** Explicitly configured Pi compaction reserveTokens for the active model, if enabled. */
+	compactionReserveTokens?: number;
 	/** Pre-fetched memoized usage totals from cache-key check (avoids double lookup on miss). */
 	usageTotals?: UsageTotals;
 	phase: number;
@@ -175,13 +179,16 @@ function buildContextSegment(input: FooterRenderInput): string {
 	const asciiGauge = config.icons.mode === "ascii";
 	const contextUsage = input.hasContextUsage ? input.contextUsage : getCachedContextUsage(ctx);
 	// Pi sizes context by the routed physical model; a virtual (routed) model itself
-	// reports contextWindow 0, which `??` would keep. Prefer Pi's figure, then a real window.
-	const contextWindow = resolveContextWindow(contextUsage, ctx.model?.contextWindow);
-	const useLiveContext =
-		liveContext !== undefined && contextWindow !== undefined && contextWindow > 0;
-	const contextPercent = useLiveContext
-		? (liveContext.tokens / contextWindow) * 100
-		: contextUsage?.percent;
+	// reports contextWindow 0, which `??` would keep. Prefer Pi's figure, then a real window,
+	// and apply any explicit compaction reserveTokens cap so the gauge tracks the real budget.
+	const rawWindow = resolveContextWindow(contextUsage, ctx.model?.contextWindow);
+	const contextWindow = resolveEffectiveContextWindow(rawWindow, input.compactionReserveTokens);
+	const contextPercent = resolveContextPercent({
+		rawWindow,
+		effectiveWindow: contextWindow,
+		contextUsage,
+		liveTokens: liveContext?.tokens,
+	});
 	const tier = contextColorTier(contextPercent, config.contextThresholds);
 	const label = buildContextDisplayLabel({
 		percent: contextPercent,

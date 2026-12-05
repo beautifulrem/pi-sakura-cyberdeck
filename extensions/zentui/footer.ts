@@ -204,6 +204,8 @@ export type FooterHooks = {
 	scheduleProjectRefresh: () => void;
 	setExtensionStatusesGetter?: (fn: (() => ReadonlyMap<string, string>) | undefined) => void;
 	getLiveContext?: () => LiveContextOverride | undefined;
+	/** Explicit Pi compaction reserveTokens for the active model when auto-compaction is enabled. */
+	getCompactionReserveTokens?: (model: ExtensionContext["model"]) => number | undefined;
 	/** True between agent_start and agent_end. */
 	isAgentWorking: () => boolean;
 	/** Receives a callback that re-evaluates the pulse timer (config change / agent state). */
@@ -424,8 +426,9 @@ function serializeContextInputs(
 	contextUsage: ReturnType<ExtensionContext["getContextUsage"]>,
 	liveContext: LiveContextOverride | undefined,
 	modelContextWindow: number | undefined,
+	compactionReserveTokens: number | undefined,
 ): string {
-	return `${str(contextUsage?.tokens)},${str(contextUsage?.contextWindow)},${str(contextUsage?.percent)},${str(liveContext?.tokens)},${str(modelContextWindow)}`;
+	return `${str(contextUsage?.tokens)},${str(contextUsage?.contextWindow)},${str(contextUsage?.percent)},${str(liveContext?.tokens)},${str(modelContextWindow)},${str(compactionReserveTokens)}`;
 }
 
 function computeTimeBucketKey(
@@ -589,6 +592,7 @@ function buildStaticFrameKey(
 	contextUsage: ReturnType<ExtensionContext["getContextUsage"]>,
 	liveContext: LiveContextOverride | undefined,
 	modelContextWindow: number | undefined,
+	compactionReserveTokens: number | undefined,
 	nowMs: number,
 ): string {
 	return [
@@ -598,7 +602,9 @@ function buildStaticFrameKey(
 		serializeFooterState(state),
 		extStatusConfigKey,
 		usageTotals ? serializeUsageTotals(usageTotals) : "",
-		vis.needsContext ? serializeContextInputs(contextUsage, liveContext, modelContextWindow) : "",
+		vis.needsContext
+			? serializeContextInputs(contextUsage, liveContext, modelContextWindow, compactionReserveTokens)
+			: "",
 		computeTimeBucketKey(vis, state.sessionStartEpoch, nowMs),
 	].join("\0");
 }
@@ -673,6 +679,7 @@ export function installFooter(
 			liveContext: LiveContextOverride | undefined,
 			hasContextUsage: boolean,
 			contextUsage: ReturnType<ExtensionContext["getContextUsage"]>,
+			compactionReserveTokens: number | undefined,
 			usageTotals: UsageTotals | undefined,
 			rawStatuses: ReadonlyMap<string, string>,
 			extStatusConfigKey: string,
@@ -696,6 +703,7 @@ export function installFooter(
 				liveContext,
 				contextUsage,
 				hasContextUsage,
+				compactionReserveTokens,
 				usageTotals,
 				phase,
 				separator,
@@ -749,6 +757,9 @@ export function installFooter(
 			const vis = getFooterVisibility(config);
 			const nowMs = vis.needsTime || vis.needsDuration ? Date.now() : 0;
 			const liveContext = vis.needsContext ? hooks.getLiveContext?.() : undefined;
+			const compactionReserveTokens = vis.needsContext
+				? hooks.getCompactionReserveTokens?.(ctx.model)
+				: undefined;
 
 			if (pulseTimer !== undefined) {
 				frameCache = undefined;
@@ -762,6 +773,7 @@ export function installFooter(
 						liveContext,
 						false,
 						undefined,
+						compactionReserveTokens,
 						undefined,
 						rawStatuses,
 						extStatusConfigKey,
@@ -784,6 +796,7 @@ export function installFooter(
 				contextUsage,
 				liveContext,
 				ctx.model?.contextWindow,
+				compactionReserveTokens,
 				nowMs,
 			);
 
@@ -801,6 +814,7 @@ export function installFooter(
 					liveContext,
 					vis.needsContext,
 					contextUsage,
+					compactionReserveTokens,
 					usageTotals,
 					rawStatuses,
 					extStatusConfigKey,

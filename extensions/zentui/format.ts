@@ -280,6 +280,104 @@ export function buildSessionDurationLabel(startEpoch: number, now = Date.now()):
 	return `${seconds}s`;
 }
 
+type ModelIdentityLike = {
+	readonly provider?: unknown;
+	readonly id?: unknown;
+};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseNonNegativeSafeInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+		? value
+		: undefined;
+}
+
+function readModelOverrideReserve(
+	modelOverrides: unknown,
+	modelKey: string,
+): { matched: true; value: number | undefined } | { matched: false } {
+	if (!isPlainRecord(modelOverrides)) return { matched: true, value: undefined };
+	if (!Object.hasOwn(modelOverrides, modelKey)) return { matched: false };
+	const entry = modelOverrides[modelKey];
+	if (!isPlainRecord(entry)) return { matched: true, value: undefined };
+	if (entry.reserveTokens === undefined) return { matched: false };
+	return { matched: true, value: parseNonNegativeSafeInt(entry.reserveTokens) };
+}
+
+/**
+ * Resolve an explicitly configured Pi compaction `reserveTokens` value from `pi.getSettings()`.
+ *
+ * Follows Pi's `SettingsManager.getCompactionSettings(model)` precedence:
+ * - `compaction.enabled === false` disables automatic compaction, so no reserve is subtracted.
+ * - `compaction.modelOverrides["provider/modelId"].reserveTokens` wins over top-level
+ *   `compaction.reserveTokens` (including an explicit `0`).
+ * - Omitting both leaves Pi's built-in 16,384 default unapplied so the raw model window stays
+ *   unchanged for unconfigured setups; malformed entries fail safe to `undefined`.
+ */
+export function resolveConfiguredCompactionReserveTokens(
+	settings: unknown,
+	model: ModelIdentityLike | undefined,
+): number | undefined {
+	if (!isPlainRecord(settings)) return undefined;
+	const compaction = settings.compaction;
+	if (!isPlainRecord(compaction) || compaction.enabled === false) return undefined;
+
+	const provider = typeof model?.provider === "string" ? model.provider : "";
+	const id = typeof model?.id === "string" ? model.id : "";
+	const modelKey = provider && id ? `${provider}/${id}` : undefined;
+	if (modelKey !== undefined && compaction.modelOverrides !== undefined) {
+		const override = readModelOverrideReserve(compaction.modelOverrides, modelKey);
+		if (override.matched) return override.value;
+	}
+
+	if (compaction.reserveTokens === undefined) return undefined;
+	return parseNonNegativeSafeInt(compaction.reserveTokens);
+}
+
+/**
+ * Compute the effective usable context window after subtracting an explicit compaction reserve.
+ * Falls back to `rawWindow` when no positive reserve applies or when `reserve >= rawWindow`.
+ */
+export function resolveEffectiveContextWindow(
+	rawWindow: number | undefined,
+	compactionReserveTokens: number | undefined,
+): number | undefined {
+	if (rawWindow === undefined || !Number.isFinite(rawWindow) || rawWindow <= 0) return rawWindow;
+	if (
+		compactionReserveTokens === undefined ||
+		!Number.isFinite(compactionReserveTokens) ||
+		compactionReserveTokens <= 0
+	) {
+		return rawWindow;
+	}
+	const effective = rawWindow - compactionReserveTokens;
+	return effective > 0 ? effective : rawWindow;
+}
+
+export function resolveContextPercent(options: {
+	rawWindow: number | undefined;
+	effectiveWindow: number | undefined;
+	contextUsage: ReturnType<ExtensionContext["getContextUsage"]>;
+	liveTokens: number | undefined;
+}): number | null | undefined {
+	const { rawWindow, effectiveWindow, contextUsage, liveTokens } = options;
+	const hasValidWindow =
+		effectiveWindow !== undefined && Number.isFinite(effectiveWindow) && effectiveWindow > 0;
+	if (liveTokens !== undefined && hasValidWindow) {
+		return (liveTokens / effectiveWindow) * 100;
+	}
+	if (effectiveWindow !== rawWindow && hasValidWindow) {
+		const tokens = contextUsage?.tokens;
+		return tokens !== null && tokens !== undefined
+			? (tokens / effectiveWindow) * 100
+			: contextUsage?.percent;
+	}
+	return contextUsage?.percent;
+}
+
 export function contextColorTier(
 	percent: number | null | undefined,
 	thresholds: ContextThresholds = { warning: 70, error: 90 },
