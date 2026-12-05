@@ -3,17 +3,26 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { type ColorMode, getColorMode, paintFg, type RGB } from "../shared/color";
 import { normalizeWidth, resolveRightInset, sameLines } from "../shared/tui-context";
 import { renderSakuraFrameGradient, splitGraphemes } from "./gradient";
+import {
+	collectPanelBgWrappers,
+	type PanelBgWrapper,
+	panelBgSignature,
+	stripPanelBg,
+	TOOL_PANEL_BG_TOKENS,
+} from "./panel-bg";
 import { installPrototypePatch } from "./prototype-patch-registry";
 import { safeThemeFg } from "./style";
 
 /**
  * Tool card chrome: sakura gradient title frame + status rail around Pi's own tool rendering.
  *
- * Body lines are Pi's render output at `width - 3` columns, passed through byte-for-byte: the
- * pack never rewrites, strips or truncates tool output. Only hidden cards stay stock;
- * `renderShell: "self"` tools such as `edit` and results with images (e.g. `read` of a PNG on
- * a vision model, browser screenshots) are framed like any other. Terminal image rows are
- * passed through untouched apart from the left rail (see `railLine`).
+ * Body lines are Pi's render output at `width - 3` columns, with only Pi's outer panel background
+ * fill (`toolPendingBg` / `toolSuccessBg` / `toolErrorBg`) stripped so the framed card stays
+ * transparent on any theme; foreground styles, semantic colors, and any ANSI background emitted
+ * by tool output itself stay untouched. Only hidden cards stay stock; `renderShell: "self"` tools
+ * such as `edit` and results with images (e.g. `read` of a PNG on a vision model, browser
+ * screenshots) are framed like any other. Terminal image rows are passed through untouched apart
+ * from the left rail (see `railLine`).
  *
  * Why a component hook instead of `pi.registerToolRenderer()`: that API selects a tool's own
  * `renderShell`/`renderCall`/`renderResult`, which draws the *inside* of the tool row. This card
@@ -45,6 +54,7 @@ type CardRender = {
 	name: string;
 	colorMode: string;
 	statusStyle: string;
+	bgSignature: string;
 	added: number;
 	removed: number;
 	/** Number of leading inner lines kept outside the frame (Pi's spacer row). */
@@ -118,15 +128,17 @@ function railLine(
 	left: string,
 	right: string,
 	colorMode: ColorMode,
+	bgWrappers: readonly PanelBgWrapper[],
 ): string {
 	if (isTerminalImageLine(line)) return `${left}${line}`;
+	const clean = stripPanelBg(line, bgWrappers);
 	// A self-rendered tool may return rows wider than the width it was given; clip them so the
 	// right rail stays inside the card instead of being cut off by the terminal.
-	const lineWidth = visibleWidth(line);
-	let body = line;
+	const lineWidth = visibleWidth(clean);
+	let body = clean;
 	let bodyWidth = lineWidth;
 	if (lineWidth > innerWidth) {
-		body = truncateToWidth(line, innerWidth, "");
+		body = truncateToWidth(clean, innerWidth, "");
 		bodyWidth = visibleWidth(body);
 	}
 	const pad = innerWidth - bodyWidth;
@@ -233,6 +245,7 @@ function buildCard(
 	stats: DiffStats | undefined,
 	theme: Theme | undefined,
 	colorMode: ColorMode,
+	bgWrappers: readonly PanelBgWrapper[],
 ): { lines: string[]; prefix: number } {
 	const prefix = inner[0] === "" ? 1 : 0; // Pi's Spacer(1) row stays above the frame
 	const role = status === "error" ? "error" : status === "ok" ? "success" : "toolTitle";
@@ -243,7 +256,7 @@ function buildCard(
 	lines.push(renderSakuraFrameGradient(frameTop(statusText(status, name, stats), width)));
 	const innerWidth = width - RAIL_COLUMNS;
 	for (let i = prefix; i < inner.length; i++) {
-		lines.push(railLine(inner[i]!, innerWidth, left, right, colorMode));
+		lines.push(railLine(inner[i]!, innerWidth, left, right, colorMode, bgWrappers));
 	}
 	lines.push(renderSakuraFrameGradient(frameBottom(width)));
 	return { lines, prefix };
@@ -324,6 +337,8 @@ export function installToolExecutionStyle(
 			const colorMode = getColorMode();
 			const role = status === "error" ? "error" : status === "ok" ? "success" : "toolTitle";
 			const statusStyle = theme ? safeThemeFg(theme, role, "x") : "";
+			const bgWrappers = collectPanelBgWrappers(TOOL_PANEL_BG_TOKENS, theme);
+			const bgSignature = panelBgSignature(bgWrappers);
 			const stats = statsForResult(runtime.result);
 			const cached = cards.get(receiver as object);
 			if (
@@ -335,6 +350,7 @@ export function installToolExecutionStyle(
 				cached.name === name &&
 				cached.colorMode === colorMode &&
 				cached.statusStyle === statusStyle &&
+				cached.bgSignature === bgSignature &&
 				cached.added === (stats?.added ?? 0) &&
 				cached.removed === (stats?.removed ?? 0) &&
 				sameLines(cached.inner, lines)
@@ -342,7 +358,7 @@ export function installToolExecutionStyle(
 				return cached.lines;
 			}
 
-			const card = buildCard(lines, cardWidth, status, name, stats, theme, colorMode);
+			const card = buildCard(lines, cardWidth, status, name, stats, theme, colorMode, bgWrappers);
 			cards.set(receiver as object, {
 				width,
 				innerWidth,
@@ -351,6 +367,7 @@ export function installToolExecutionStyle(
 				name,
 				colorMode,
 				statusStyle,
+				bgSignature,
 				added: stats?.added ?? 0,
 				removed: stats?.removed ?? 0,
 				prefix: card.prefix,

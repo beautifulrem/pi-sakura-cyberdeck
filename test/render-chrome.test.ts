@@ -22,6 +22,12 @@ import { getColorMode, setColorMode } from "../extensions/shared/color";
 import { renderStyleForSource, safeThemeFg } from "../extensions/zentui/style";
 import { renderSakuraFrameGradient } from "../extensions/zentui/gradient";
 import type { PolishedTuiConfig } from "../extensions/zentui/config";
+import {
+	collectPanelBgWrappers,
+	stripPanelBg,
+	TOOL_PANEL_BG_TOKENS,
+	USER_MESSAGE_BG_TOKENS,
+} from "../extensions/zentui/panel-bg";
 import { patchSelectorBorderStyle } from "../extensions/zentui/selector-border";
 import {
 	applyThinkingLabel,
@@ -104,12 +110,16 @@ function finish(tool: ToolExecutionComponent, isError: boolean, text = "done", d
 	);
 }
 
-test("tool card passes Pi's body lines through byte-for-byte inside the frame", () => {
+const BG_SGR = /\x1b\[(?:4[0-7]|48;|10[0-7])/;
+
+test("tool card keeps Pi's body lines byte-for-byte inside the frame except stripping outer panel fill", () => {
 	const tool = makeTool();
 	finish(tool, false);
 	const width = 60;
 	const inner = stockToolRender.call(tool, width - 3);
 	const out = tool.render(width);
+	const bgWrappers = collectPanelBgWrappers(TOOL_PANEL_BG_TOKENS, activeTheme);
+	assert.ok(bgWrappers.length > 0, "dark theme defines solid tool panel backgrounds");
 
 	assert.equal(out[0], "", "Pi's spacer row stays above the frame");
 	assert.equal(out.length, inner.length + 2, "only a title row and a bottom row are added");
@@ -117,7 +127,9 @@ test("tool card passes Pi's body lines through byte-for-byte inside the frame", 
 	assert.match(strip(out.at(-1)!), /^╰─+╯$/);
 	for (let i = 1; i < inner.length; i++) {
 		const line = out[i + 1]!;
-		assert.ok(line.includes(inner[i]!), `body line ${i} unchanged`);
+		const expectedBody = stripPanelBg(inner[i]!, bgWrappers);
+		assert.equal(BG_SGR.test(line), false, `body line ${i} has no solid panel background fill`);
+		assert.ok(line.includes(expectedBody), `body line ${i} content and foreground ANSI unchanged`);
 		assert.equal(strip(line), `┃ ${strip(inner[i]!)}│`);
 	}
 	const plainBody = out.map(strip).join("\n");
@@ -305,22 +317,26 @@ test("fullscreen click on the framed body still toggles expansion; frame rows ar
 	assert.equal(state.expanded, true);
 });
 
-test("user message keeps Pi's markdown options, transforms and OSC 133 markers", () => {
+test("user message keeps Pi's markdown options, transforms and OSC 133 markers with transparent interior", () => {
 	const text = "1) first\n2) second\n\n\\*not emphasis\\*";
 	const user = new UserMessageComponent(text);
 	const width = 50;
 	const out = user.render(width);
 	const inner = stockUserRender.call(user, width - 2);
+	const bgWrappers = collectPanelBgWrappers(USER_MESSAGE_BG_TOKENS, activeTheme);
+	assert.ok(bgWrappers.length > 0, "dark theme defines solid userMessageBg");
 
 	assert.equal(out.length, inner.length + 2);
 	assert.match(strip(out[0]!), /^─{50}$/);
 	assert.match(strip(out.at(-1)!), /^─{50}$/);
 	const osc133 = /^(?:\x1b\]133;[ABC]\x07)+/;
 	for (let i = 0; i < inner.length; i++) {
-		// Pi's leading OSC 133 markers move in front of the rail; the rest passes through.
+		// Pi's leading OSC 133 markers move in front of the rail; outer panel fill is stripped and the rest passes through.
 		const markers = osc133.exec(inner[i]!)?.[0] ?? "";
+		const expectedBody = stripPanelBg(inner[i]!.slice(markers.length), bgWrappers);
+		assert.equal(BG_SGR.test(out[i + 1]!), false, `inner line ${i} has no solid panel background fill`);
 		assert.ok(out[i + 1]!.startsWith(markers), `inner line ${i} keeps its prompt markers first`);
-		assert.ok(out[i + 1]!.endsWith(inner[i]!.slice(markers.length)), `inner line ${i} passed through`);
+		assert.ok(out[i + 1]!.endsWith(expectedBody), `inner line ${i} passed through`);
 		assert.equal(strip(out[i + 1]!), `▐ ${strip(inner[i]!)}`);
 	}
 	const plain = out.map(strip).join("\n");
@@ -331,17 +347,26 @@ test("user message keeps Pi's markdown options, transforms and OSC 133 markers",
 	assert.equal(user.render(width), out, "cached while unchanged");
 });
 
-test("user message honours copy-friendly mode (no rail, full-width body)", () => {
+test("user message honours copy-friendly mode (no rail, full-width transparent body)", () => {
 	const copyConfig = { features: { copyFriendly: true }, icons: { rail: "▐" } } as unknown as PolishedTuiConfig;
 	const cleanup = installUserMessageStyle(undefined, () => copyConfig);
 	try {
 		const user = new UserMessageComponent("hello");
 		const out = user.render(40);
 		const inner = stockUserRender.call(user, 40);
-		assert.deepEqual(out.slice(1, -1), inner);
+		const bgWrappers = collectPanelBgWrappers(USER_MESSAGE_BG_TOKENS);
+		const osc133 = /^(?:\x1b\]133;[ABC]\x07)+/;
+		const expected = inner.map((line) => {
+			const markers = osc133.exec(line)?.[0] ?? "";
+			return `${markers}${stripPanelBg(line.slice(markers.length), bgWrappers)}`;
+		});
+		assert.deepEqual(out.slice(1, -1), expected);
+		for (const row of out.slice(1, -1)) {
+			assert.equal(BG_SGR.test(row), false, "copy-friendly user message keeps transparent interior");
+		}
 	} finally {
 		cleanup();
-		cleanups[1] = installUserMessageStyle(undefined, () => config);
+		cleanups[1] = installUserMessageStyle(() => activeTheme, () => config);
 	}
 });
 
@@ -429,15 +454,17 @@ test("image results are framed on every terminal; image rows only gain the left 
 				const isImageRow = (line: string) => protocolPrefix !== undefined && line.includes(protocolPrefix);
 				const imageRows = inner.filter(isImageRow);
 				assert.equal(imageRows.length, images ? 1 : 0, `${label}: Pi drew the image as expected`);
+				const bgWrappers = collectPanelBgWrappers(TOOL_PANEL_BG_TOKENS, activeTheme);
 				for (let i = 1; i < inner.length; i++) {
 					const line = out[i + 1]!;
 					if (isImageRow(inner[i]!)) {
 						assert.ok(line.endsWith(inner[i]!), `${label}: image row ${i} passed through untouched`);
 						assert.equal(strip(line.slice(0, line.length - inner[i]!.length)), "┃ ", `${label}: left rail only`);
 					} else {
+						const expectedBody = stripPanelBg(inner[i]!, bgWrappers);
 						assert.equal(visibleWidth(line), width, `${label}: row ${i} fills the card`);
 						assert.ok(strip(line).startsWith("┃ ") && strip(line).endsWith("│"), `${label}: row ${i} has both rails`);
-						assert.ok(line.includes(inner[i]!), `${label}: row ${i} content unchanged`);
+						assert.ok(line.includes(expectedBody), `${label}: row ${i} content unchanged`);
 					}
 				}
 			}

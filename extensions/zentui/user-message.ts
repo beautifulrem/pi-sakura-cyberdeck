@@ -4,6 +4,14 @@ import { getColorMode, paintFg, type RGB } from "../shared/color";
 import { normalizeWidth, resolveRightInset, sameLines } from "../shared/tui-context";
 import type { PolishedTuiConfig } from "./config";
 import { renderSakuraFrameGradient } from "./gradient";
+import {
+	collectPanelBgWrappers,
+	EMPTY_PANEL_BG_WRAPPERS,
+	type PanelBgWrapper,
+	panelBgSignature,
+	stripPanelBg,
+	USER_MESSAGE_BG_TOKENS,
+} from "./panel-bg";
 import { installPrototypePatch } from "./prototype-patch-registry";
 import { safeThemeFg } from "./style";
 
@@ -11,9 +19,10 @@ import { safeThemeFg } from "./style";
  * User prompt chrome: gradient hairlines above/below plus a sakura rail on the left.
  *
  * The message body is Pi's own UserMessageComponent render (markdown options, extension
- * markdown transformers, outputPad, OSC 133 prompt markers) at the reduced width, passed through
- * byte-for-byte except that leading OSC 133 markers stay in front of the rail (see `railLine`).
- * Copy-friendly mode drops the rail so copied text has no extra glyphs.
+ * markdown transformers, outputPad, OSC 133 prompt markers) at the reduced width, with only Pi's
+ * outer `userMessageBg` panel fill stripped so the framed card stays transparent on any theme
+ * while leading OSC 133 markers remain in front of the rail (see `railLine`). Copy-friendly mode
+ * drops the rail so copied text has no extra glyphs.
  */
 
 type Cleanup = () => void;
@@ -44,12 +53,17 @@ function railFor(config: PolishedTuiConfig | undefined): { text: string; columns
  */
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
 
-function railLine(line: string, rail: string): string {
-	if (!rail) return line;
+function railLine(
+	line: string,
+	rail: string,
+	bgWrappers: readonly PanelBgWrapper[],
+): string {
+	if (!rail && bgWrappers.length === 0) return line;
 	// Keep Pi's markers in front of the rail: behind it they would leak to the terminal (a false
 	// shell-prompt mark that also ends OSC 7501 program status) and prompt navigation would miss them.
 	const markers = OSC133_ZONE_PREFIX.exec(line)?.[0] ?? "";
-	return `${markers}${rail}${line.slice(markers.length)}`;
+	const body = stripPanelBg(line.slice(markers.length), bgWrappers);
+	return `${markers}${rail}${body}`;
 }
 
 export function renderUserMessageCard(
@@ -57,9 +71,10 @@ export function renderUserMessageCard(
 	width: number,
 	rail: string,
 	border = renderSakuraFrameGradient("─".repeat(normalizeWidth(width))),
+	bgWrappers: readonly PanelBgWrapper[] = EMPTY_PANEL_BG_WRAPPERS,
 ): string[] {
 	const lines: string[] = [border];
-	for (const line of inner) lines.push(railLine(line, rail));
+	for (const line of inner) lines.push(railLine(line, rail, bgWrappers));
 	lines.push(border);
 	return lines;
 }
@@ -99,15 +114,17 @@ export function installUserMessageStyle(
 			}
 
 			const lines = inner as string[];
-			const theme = config?.colorSources?.userMessages === "theme" ? getTheme?.() : undefined;
+			const activeTheme = getTheme?.();
+			const railTheme = config?.colorSources?.userMessages === "theme" ? activeTheme : undefined;
+			const bgWrappers = collectPanelBgWrappers(USER_MESSAGE_BG_TOKENS, activeTheme);
 			// The brand frame stays gradient; colorSources.userMessages controls the rail only.
 			const border = renderSakuraFrameGradient("─".repeat(cardWidth));
 			const paintedRail = rail.text
-				? theme
-					? safeThemeFg(theme, "accent", rail.text)
+				? railTheme
+					? safeThemeFg(railTheme, "accent", rail.text)
 					: paintFg(RAIL_RGB, rail.text)
 				: "";
-			const chromeKey = `${cardWidth}\0${paintedRail}\0${border}\0${getColorMode()}`;
+			const chromeKey = `${cardWidth}\0${paintedRail}\0${border}\0${getColorMode()}\0${panelBgSignature(bgWrappers)}`;
 			const cached = cards.get(receiver as object);
 			if (
 				cached &&
@@ -117,7 +134,7 @@ export function installUserMessageStyle(
 			) {
 				return cached.lines;
 			}
-			const card = renderUserMessageCard(lines, cardWidth, paintedRail, border);
+			const card = renderUserMessageCard(lines, cardWidth, paintedRail, border, bgWrappers);
 			cards.set(receiver as object, { width, chromeKey, inner: lines, lines: card });
 			return card;
 		},
