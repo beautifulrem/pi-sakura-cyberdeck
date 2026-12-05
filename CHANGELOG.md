@@ -3,6 +3,30 @@
 All notable changes to pi-sakura-cyberdeck. Pi >= 1.5.0 shows new package entries
 once after updating; run `/sakura-changelog` on any supported Pi to read this file.
 
+## [1.5.8] - 2026-12-06
+
+### Highlights
+
+- **Full-range Sakura gradient context gauge**: the footer context progress bar now keeps its
+  Sakura Macaron gradient across the entire 0%–100% range instead of snapping to flat solid yellow
+  at warning thresholds or flat solid coral at error thresholds.
+- **Neutral sky-blue left rail on custom & system cards**: extension/custom message cards
+  (`[lsp-diagnostics]`, etc.) and sibling summary/skill cards now always paint their left vertical
+  rail in sky blue (`#9FD3F2`) instead of inheriting theme `customMessageLabel` colors that can
+  read like error red.
+
+### Fixed
+
+- **Solid yellow/red context gauge at high usage** (`extensions/zentui/gradient.ts`): removed the
+  solid `WARNING_FILL` and `ERROR_FILL` overrides in `renderMacaronGauge` so filled gauge cells
+  always walk the Sakura→sky theme gradient from 0% to 100%, while the adjacent percentage label
+  continues signaling `contextNormal` / `contextWarning` / `contextError` thresholds.
+- **Misleading red/magenta left rail on extension message cards**
+  (`extensions/zentui/custom-message.ts`): custom/plugin messages do not expose an explicit
+  pass/fail outcome, so `CustomMessageComponent`, `BranchSummaryMessageComponent`,
+  `CompactionSummaryMessageComponent` and `SkillInvocationMessageComponent` now always paint
+  their left vertical rail in neutral sky blue (`#9FD3F2`, adapting to 256-color and `NO_COLOR`).
+
 ## [1.5.7] - 2026-12-06
 
 ### Highlights
