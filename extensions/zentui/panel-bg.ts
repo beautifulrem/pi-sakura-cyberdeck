@@ -2,7 +2,8 @@ import type { Theme, ThemeBg } from "@earendil-works/pi-coding-agent";
 
 /**
  * Outer panel-background wrapper produced by Pi's `theme.bg(token, line)` around framed
- * transcript cards (`UserMessageComponent` and `ToolExecutionComponent`).
+ * transcript cards (`UserMessageComponent`, `ToolExecutionComponent`, `CustomMessageComponent`,
+ * and summary/skill cards).
  *
  * When Zentui draws its own Sakura frame around those cards, keeping Pi's solid theme panel fill
  * (e.g. from Pi's default `system`, `dark`, or `light` themes) paints a colored rectangle inside
@@ -19,6 +20,12 @@ export type PanelBgWrapper = {
 export const EMPTY_PANEL_BG_WRAPPERS: readonly PanelBgWrapper[] = Object.freeze([]);
 export const USER_MESSAGE_BG_TOKENS: readonly ThemeBg[] = Object.freeze(["userMessageBg"]);
 export const TOOL_PANEL_BG_TOKENS: readonly ThemeBg[] = Object.freeze([
+	"toolPendingBg",
+	"toolSuccessBg",
+	"toolErrorBg",
+]);
+export const CUSTOM_MESSAGE_BG_TOKENS: readonly ThemeBg[] = Object.freeze([
+	"customMessageBg",
 	"toolPendingBg",
 	"toolSuccessBg",
 	"toolErrorBg",

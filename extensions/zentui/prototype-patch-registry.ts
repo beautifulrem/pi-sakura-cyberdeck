@@ -8,7 +8,9 @@ export type PrototypePatchAdapter =
 	| "user-message-render"
 	| "selector-border-render"
 	| "tool-execution-render"
-	| "tool-execution-mouse";
+	| "tool-execution-mouse"
+	| "custom-message-render"
+	| "custom-message-mouse";
 
 export type PrototypeMethodName = "render" | "handleMouse";
 type PrototypeMethod = (this: unknown, ...args: unknown[]) => unknown;

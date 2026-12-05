@@ -61,6 +61,7 @@ import { fixedEditorRemovedMessage, registerZentuiSettingsCommand } from "./sett
 import { createInitialState, type FooterState, syncState } from "./state";
 import { applyThinkingLabel } from "./thinking-message";
 import { registerThinkingTrail } from "./thinking-trail";
+import { installCustomMessageStyle } from "./custom-message";
 import { installToolExecutionStyle } from "./tool-execution";
 import { PolishedEditor, WrappedPolishedEditor } from "./ui";
 import { installUserMessageStyle } from "./user-message";
@@ -385,6 +386,7 @@ export default function (pi: ExtensionAPI) {
 		tryInstall(() => installSelectorBorderStyle(getActiveTheme, getCurrentConfig));
 		tryInstall(() => installUserMessageStyle(getActiveTheme, getCurrentConfig, getTranscriptRightInset));
 		tryInstall(() => installToolExecutionStyle(getActiveTheme, getTranscriptRightInset));
+		tryInstall(() => installCustomMessageStyle(getActiveTheme, getTranscriptRightInset));
 		cleanupPrototypePatches = () => {
 			for (let i = disposers.length - 1; i >= 0; i -= 1) {
 				try {

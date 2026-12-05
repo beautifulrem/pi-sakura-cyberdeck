@@ -323,7 +323,9 @@ test("installPrototypePatches is fail-soft and transactional with zero partial l
 
 test("live mid-session theme and colorMode swaps immediately repaint editor, footer, tool card, and user message", async (t) => {
 	const { getColorMode, setColorMode } = await import("../extensions/shared/color");
-	const { ToolExecutionComponent, UserMessageComponent } = await import("@earendil-works/pi-coding-agent");
+	const { CustomMessageComponent, ToolExecutionComponent, UserMessageComponent } = await import(
+		"@earendil-works/pi-coding-agent"
+	);
 	const prevMode = getColorMode();
 	t.after(() => setColorMode(prevMode));
 
@@ -410,6 +412,16 @@ test("live mid-session theme and colorMode swaps immediately repaint editor, foo
 		40,
 	);
 	assert.ok(toolLines.join("\n").includes("<B:success>"), toolLines.join("\n"));
+	const customMsg = Object.create(CustomMessageComponent.prototype) as {
+		message: { customType: string };
+		children: Array<{ render: () => string[] }>;
+	};
+	customMsg.message = { customType: "lsp-diagnostics" };
+	customMsg.children = [{ render: () => [""] }, { render: () => ["diag"] }];
+	const customLines = CustomMessageComponent.prototype.render.call(customMsg, 40);
+	const customJoined = customLines.join("\n");
+	assert.ok(customJoined.replace(/\x1b\[[0-9;]*m/g, "").includes("◇ LSP DIAGNOSTICS"), customJoined);
+	assert.ok(customJoined.includes("<B:customMessageLabel>"), customJoined);
 
 	// Switching to a monochrome theme immediately switches colorMode to "none" and drops theme styling.
 	(session.ctx.ui as { theme: unknown }).theme = themeNone;

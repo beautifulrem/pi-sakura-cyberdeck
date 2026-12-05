@@ -5,6 +5,7 @@ import {
 	createBashToolDefinition,
 	createEditToolDefinition,
 	createReadToolDefinition,
+	CustomMessageComponent,
 	initTheme,
 	Theme,
 	ToolExecutionComponent,
@@ -12,8 +13,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { mergeConfig } from "../extensions/zentui/config";
+import { installCustomMessageStyle } from "../extensions/zentui/custom-message";
 import {
 	collectPanelBgWrappers,
+	CUSTOM_MESSAGE_BG_TOKENS,
 	panelBgSignature,
 	stripPanelBg,
 	TOOL_PANEL_BG_TOKENS,
@@ -386,4 +389,49 @@ test("live theme switches invalidate cached card frames and uninstalling restore
 	tool.invalidate();
 	assert.ok(user.render(60).some((line) => BG_SGR.test(line)), "stock user message restored");
 	assert.ok(tool.render(60).some((line) => BG_SGR.test(line)), "stock tool execution restored");
+});
+
+test("custom extension messages stay transparent across dark/light/sakura theme switches and restore cleanly", () => {
+	let currentTheme: Theme | undefined;
+	const cleanupCustom = installCustomMessageStyle(() => currentTheme);
+	const custom = new CustomMessageComponent({
+		role: "custom",
+		customType: "lsp-diagnostics",
+		display: true,
+		content: "Checked 1 file(s): 0 diagnostic(s), 0 clean, 1 error(s)",
+		timestamp: 1,
+	});
+
+	try {
+		initTheme("dark");
+		currentTheme = (globalThis as Record<symbol, unknown>)[PI_THEME_KEY] as Theme;
+		assert.ok(collectPanelBgWrappers(CUSTOM_MESSAGE_BG_TOKENS, currentTheme).length >= 1);
+		const darkCustom = custom.render(60);
+		for (const line of darkCustom) assert.equal(BG_SGR.test(line), false, "dark customMessageBg stripped");
+
+		initTheme("light");
+		currentTheme = (globalThis as Record<symbol, unknown>)[PI_THEME_KEY] as Theme;
+		custom.invalidate();
+		const lightCustom = custom.render(60);
+		assert.notEqual(lightCustom, darkCustom);
+		for (const line of lightCustom) assert.equal(BG_SGR.test(line), false, "light customMessageBg stripped");
+
+		const sakura = loadSakuraTheme("truecolor");
+		const restoreSakura = setGlobalThemeForTest(sakura);
+		try {
+			currentTheme = sakura;
+			custom.invalidate();
+			const sakuraCustom = custom.render(60);
+			assert.notEqual(sakuraCustom, lightCustom);
+			for (const line of sakuraCustom) assert.equal(BG_SGR.test(line), false);
+		} finally {
+			restoreSakura();
+		}
+	} finally {
+		cleanupCustom();
+		initTheme("dark");
+	}
+
+	custom.invalidate();
+	assert.ok(custom.render(60).some((line) => BG_SGR.test(line)), "stock customMessageBg restored");
 });

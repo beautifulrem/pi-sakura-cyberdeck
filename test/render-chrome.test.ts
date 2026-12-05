@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import {
+	BranchSummaryMessageComponent,
+	CompactionSummaryMessageComponent,
+	CustomMessageComponent,
 	DynamicBorder,
 	initTheme,
+	SkillInvocationMessageComponent,
 	ToolExecutionComponent,
 	UserMessageComponent,
 	Theme,
 } from "@earendil-works/pi-coding-agent";
+import { Box } from "@earendil-works/pi-tui";
 import {
 	type Component,
 	Container,
@@ -18,7 +23,7 @@ import {
 	TuiAltScreen,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { getColorMode, setColorMode } from "../extensions/shared/color";
+import { getColorMode, paintFg, setColorMode } from "../extensions/shared/color";
 import { renderStyleForSource, safeThemeFg } from "../extensions/zentui/style";
 import { renderSakuraFrameGradient } from "../extensions/zentui/gradient";
 import type { PolishedTuiConfig } from "../extensions/zentui/config";
@@ -33,6 +38,10 @@ import {
 	applyThinkingLabel,
 	SAKURA_HIDDEN_THINKING_LABEL,
 } from "../extensions/zentui/thinking-message";
+import {
+	formatCustomCardLabel,
+	installCustomMessageStyle,
+} from "../extensions/zentui/custom-message";
 import {
 	diffStats,
 	frameBottom,
@@ -257,6 +266,59 @@ test("semantic chrome follows theme changes and pack colors honor NO_COLOR", () 
 	} finally {
 		activeTheme = undefined;
 		config.colorSources = sources;
+		setColorMode(previous);
+	}
+});
+
+test("running tool cards keep a sky-blue left rail even when theme toolTitle is white/neutral", () => {
+	const previous = getColorMode();
+	try {
+		activeTheme = new Theme(
+			{
+				error: "#ff4455",
+				success: "#22cc66",
+				toolTitle: "#ffffff",
+				muted: "#778899",
+				text: "#ffffff",
+				thinkingXhigh: "#998877",
+			} as never,
+			{ selectedBg: "#111111" } as never,
+			"truecolor",
+		);
+		const running = makeTool({ name: "subagent" });
+		setColorMode("truecolor");
+		const truecolorLines = running.render(60);
+		assert.ok(
+			truecolorLines[2]!.startsWith(paintFg([159, 211, 242], "┃ ", "truecolor")),
+			"running left rail must be sky blue (#9FD3F2) in truecolor",
+		);
+		assert.equal(
+			truecolorLines[2]!.startsWith(activeTheme.fg("toolTitle", "┃ ")),
+			false,
+			"running left rail must not inherit neutral/white toolTitle",
+		);
+
+		setColorMode("256color");
+		const color256Lines = running.render(60);
+		assert.notEqual(color256Lines, truecolorLines, "color mode switch invalidates running card cache");
+		assert.ok(
+			color256Lines[2]!.startsWith(paintFg([159, 211, 242], "┃ ", "256color")),
+			"running left rail must use 256-color sky blue",
+		);
+
+		setColorMode("none");
+		const noColorLines = running.render(60);
+		assert.ok(noColorLines[2]!.startsWith("┃ "), "running left rail honors NO_COLOR");
+
+		setColorMode("truecolor");
+		finish(running, false);
+		const doneLines = running.render(60);
+		assert.ok(
+			doneLines[2]!.startsWith(activeTheme.fg("success", "┃ ")),
+			"completed left rail still follows theme success",
+		);
+	} finally {
+		activeTheme = undefined;
 		setColorMode(previous);
 	}
 });
@@ -893,5 +955,304 @@ test("real TuiAltScreen + ScrollView auto scrollbar never overwrites tool card r
 			}
 		},
 	);
+});
+
+test("custom extension messages (e.g. [lsp-diagnostics]) render in transparent Sakura cards across themes, widths, and insets", () => {
+	const previous = getColorMode();
+	let customTheme: Theme | undefined;
+	let inset = 0;
+	const cleanup = installCustomMessageStyle(() => customTheme, () => inset);
+	try {
+		setColorMode("truecolor");
+		initTheme("dark");
+		customTheme = new Theme(
+			{
+				customMessageLabel: "#c7b8f5",
+				customMessageText: "#f0e6f5",
+				muted: "#778899",
+				text: "#ffffff",
+				thinkingXhigh: "#998877",
+			} as never,
+			{ customMessageBg: "#332244", selectedBg: "#111111" } as never,
+			"truecolor",
+		);
+
+		const lsp = new CustomMessageComponent({
+			role: "custom",
+			customType: "lsp-diagnostics",
+			display: true,
+			content: [
+				"Automatic LSP diagnostics after edits:",
+				"",
+				"Checked 1 file(s): 0 diagnostic(s), 0 clean, 1 error(s)",
+				"",
+				"typescript LSP unavailable for /workspace/project/extensions/zentui/tool-execution.ts",
+				'Reason: command "typescript-language-server" not found',
+				"Command: typescript-language-server",
+				"Workspace: /workspace/project",
+				"Hint: Install TypeScript LSP with: pnpm add -D typescript typescript-language-server",
+			].join("\n"),
+			timestamp: 1,
+		});
+
+		const first = lsp.render(76);
+		assert.equal(first[0], "", "leading Pi Spacer(1) stays outside the frame");
+		assert.equal(first[1], renderSakuraFrameGradient(frameTop("◇ LSP DIAGNOSTICS", 76)));
+		assert.equal(first.at(-1), renderSakuraFrameGradient(frameBottom(76)));
+		assert.equal(lsp.render(76), first, "unchanged custom message card stays cached");
+		for (let i = 1; i < first.length; i++) {
+			assert.equal(visibleWidth(first[i]!), 76, `row ${i} fits width`);
+			assert.equal(/\x1b\[(?:4[0-7]|48;)/.test(first[i]!), false, `row ${i} strips customMessageBg`);
+		}
+		for (let i = 2; i < first.length - 1; i++) {
+			assert.ok(first[i]!.startsWith(customTheme.fg("customMessageLabel", "┃ ")));
+			assert.ok(first[i]!.endsWith("\x1b[38;2;159;211;242m│\x1b[39m"));
+		}
+		const plainBody = first.slice(2, -1).map(strip).join("\n");
+		assert.match(plainBody, /\[lsp-diagnostics\]/);
+		assert.match(plainBody, /Automatic LSP diagnostics after edits:/);
+		assert.match(plainBody, /typescript-language-server/);
+
+		// Theme switch updates left rail and invalidates cache.
+		customTheme = new Theme(
+			{
+				customMessageLabel: "#38bdf8",
+				customMessageText: "#ffffff",
+				muted: "#778899",
+				text: "#ffffff",
+				thinkingXhigh: "#998877",
+			} as never,
+			{ customMessageBg: "#223344", selectedBg: "#111111" } as never,
+			"truecolor",
+		);
+		const rethemed = lsp.render(76);
+		assert.notEqual(rethemed, first, "theme change invalidates custom card cache");
+		assert.ok(rethemed[2]!.startsWith(customTheme.fg("customMessageLabel", "┃ ")));
+
+		// Empty customMessageLabel falls back to Sakura lavender (#C7B8F5) instead of white.
+		customTheme = new Theme(
+			{
+				customMessageLabel: "",
+				customMessageText: "#ffffff",
+				muted: "#778899",
+				text: "#ffffff",
+				thinkingXhigh: "#998877",
+			} as never,
+			{ customMessageBg: "#223344", selectedBg: "#111111" } as never,
+			"truecolor",
+		);
+		const fallbackRail = lsp.render(76);
+		assert.ok(fallbackRail[2]!.startsWith(paintFg([199, 184, 245], "┃ ", "truecolor")));
+
+		// Fullscreen auto-scrollbar right inset reserves 1 column cleanly.
+		inset = 1;
+		const insetLines = lsp.render(76);
+		assert.notEqual(insetLines, fallbackRail);
+		assert.equal(visibleWidth(insetLines[1]!), 75);
+		assert.equal(visibleWidth(insetLines.at(-1)!), 75);
+		for (let i = 2; i < insetLines.length - 1; i++) {
+			assert.equal(visibleWidth(insetLines[i]!), 75);
+		}
+		inset = 0;
+
+		// NO_COLOR strips ANSI from borders and rails.
+		setColorMode("none");
+		const plain = lsp.render(76);
+		assert.equal(plain[1], frameTop("◇ LSP DIAGNOSTICS", 76));
+		assert.ok(plain[2]!.startsWith("┃ "));
+		assert.ok(plain[2]!.endsWith("│"));
+	} finally {
+		cleanup();
+		setColorMode(previous);
+		initTheme("dark");
+	}
+});
+
+test("custom message cards robustly adapt custom plugin renderers, wide/unclosed ANSI, images, empty output, and hostile labels", () => {
+	const previous = getColorMode();
+	let customTheme: Theme | undefined;
+	const cleanup = installCustomMessageStyle(() => customTheme);
+	try {
+		setColorMode("truecolor");
+
+		// Hostile customType label sanitization.
+		assert.equal(
+			formatCustomCardLabel("\x1b[31m\x1b]8;;https://evil\x07lsp_diag-v2\x1b]8;;\x07\x1b[0m\u202e\ninfo"),
+			"LSP DIAG V2 INFO",
+		);
+		assert.equal(formatCustomCardLabel("\x1b[31m\x1b[0m"), "MESSAGE");
+
+		// Custom renderer returning raw wide lines, short lines, unclosed SGR, inner ANSI bg, and Kitty/iTerm2 images.
+		const kitty = "\x1b_Ga=T,f=100;AAAA\x1b\\";
+		const iterm = "\x1b]1337;File=inline=1:AAAA\x07";
+		const custom = new CustomMessageComponent(
+			{ role: "custom", customType: "plugin-widget", display: true, content: "", timestamp: 1 },
+			() => ({
+				render: () => [
+					"short",
+					"x".repeat(90),
+					"\x1b[31munclosed red",
+					"\x1b[41minner alert\x1b[49m",
+					kitty,
+					iterm,
+				],
+				invalidate() {},
+			}),
+		);
+		const lines = custom.render(40);
+		assert.equal(lines[0], "");
+		assert.equal(lines[1], renderSakuraFrameGradient(frameTop("◇ PLUGIN WIDGET", 40)));
+		assert.equal(lines.at(-1), renderSakuraFrameGradient(frameBottom(40)));
+		assert.equal(visibleWidth(lines[2]!), 40, "short line padded to card width");
+		assert.equal(visibleWidth(lines[3]!), 40, "overflowing plugin row clipped inside frame");
+		assert.ok(lines[4]!.includes("\x1b[31munclosed red\x1b[0m"), "unclosed SGR reset before right rail");
+		assert.ok(lines[5]!.includes("\x1b[41minner alert\x1b[49m"), "inner plugin ANSI background preserved");
+		assert.ok(lines[6]!.endsWith(kitty) && !lines[6]!.endsWith("│"), "Kitty row keeps left rail only");
+		assert.ok(lines[7]!.endsWith(iterm) && !lines[7]!.endsWith("│"), "iTerm2 row keeps left rail only");
+
+		// Custom renderer using Box with toolErrorBg still gets transparent interior.
+		const dark = new Theme(
+			{ customMessageLabel: "#c7b8f5", error: "#ff8fa3", text: "#ffffff", muted: "#778899", thinkingXhigh: "#998877" } as never,
+			{ toolErrorBg: "#4a1e24", customMessageBg: "#332244", selectedBg: "#111111" } as never,
+			"truecolor",
+		);
+		customTheme = dark;
+		const errBox = new CustomMessageComponent(
+			{ role: "custom", customType: "diag-alert", display: true, content: "", timestamp: 1 },
+			() => {
+				const box = new Box(1, 1, (t) => dark.bg("toolErrorBg", t));
+				box.addChild(new Text(dark.fg("error", "1 error found"), 0, 0));
+				return box;
+			},
+		);
+		const errLines = errBox.render(50);
+		for (let i = 1; i < errLines.length; i++) {
+			assert.equal(errLines[i]!.includes("\x1b[48;2;74;30;36m"), false, "outer toolErrorBg stripped");
+		}
+		assert.ok(errLines.some((l) => l.includes(dark.fg("error", "1 error found"))));
+
+		// Spacer-only empty custom renderer does not draw a hollow card (patch still active).
+		const empty = new CustomMessageComponent(
+			{ role: "custom", customType: "silent-plugin", display: true, content: "", timestamp: 1 },
+			() => ({ render: () => [], invalidate() {} }),
+		);
+		assert.deepEqual(empty.render(50), [""]);
+		// Confirm the patch is indeed still installed for non-empty custom messages.
+		const nonEmpty = new CustomMessageComponent(
+			{ role: "custom", customType: "alive-plugin", display: true, content: "", timestamp: 1 },
+			() => new Text("ok", 0, 0),
+		);
+		assert.equal(nonEmpty.render(50)[1], renderSakuraFrameGradient(frameTop("◇ ALIVE PLUGIN", 50)));
+
+		// Interactive custom renderer drag capture forwards drag/release over frame rails and clears on release.
+		const mouseLog: Array<{ type: string; x: number }> = [];
+		const childComp = {
+			render: () => ["interactive child"],
+			invalidate() {},
+			handleMouse: (e: { type: string; x: number }) => {
+				mouseLog.push({ type: e.type, x: e.x });
+				return e.type === "press" ? { capture: true } : { handled: true };
+			},
+		};
+		const interactive = new CustomMessageComponent(
+			{ role: "custom", customType: "child-capture", display: true, content: "", timestamp: 1 },
+			() => childComp,
+		);
+		const interactiveLines = interactive.render(50);
+		const mkEv = (type: "press" | "drag" | "release" | "move", x: number) => ({
+			type,
+			button: type === "move" ? "none" : "left",
+			x,
+			y: 2,
+			screenX: x,
+			screenY: 2,
+			width: 50,
+			height: interactiveLines.length,
+		});
+		const pressRes = interactive.handleMouse(mkEv("press", 5) as never) as { capture?: boolean } | undefined;
+		assert.equal(pressRes?.capture, true);
+		interactive.handleMouse(mkEv("drag", 0) as never);
+		interactive.handleMouse(mkEv("release", 0) as never);
+		assert.equal(interactive.handleMouse(mkEv("move", 0) as never), undefined);
+		assert.deepEqual(mouseLog, [
+			{ type: "press", x: 3 },
+			{ type: "drag", x: -2 },
+			{ type: "release", x: -2 },
+		]);
+	} finally {
+		cleanup();
+		setColorMode(previous);
+	}
+});
+
+test("summary and skill cards are framed cleanly and remap mouse clicks to expand/collapse", () => {
+	const previous = getColorMode();
+	const cleanup = installCustomMessageStyle();
+	try {
+		setColorMode("truecolor");
+		initTheme("dark");
+
+		const branch = new BranchSummaryMessageComponent({
+			role: "branchSummary",
+			summary: "Branch details here",
+			fromId: "a",
+			timestamp: 1,
+		});
+		const compaction = new CompactionSummaryMessageComponent({
+			role: "compactionSummary",
+			summary: "Compacted details here",
+			tokensBefore: 12000,
+			timestamp: 1,
+		});
+		const skill = new SkillInvocationMessageComponent({
+			name: "deep-research",
+			location: "/tmp/deep-research/SKILL.md",
+			content: "Skill prompt body",
+			userMessage: "",
+		});
+
+		const branchLines = branch.render(60);
+		assert.equal(branchLines[0], renderSakuraFrameGradient(frameTop("◇ BRANCH", 60)));
+		assert.equal(branchLines.at(-1), renderSakuraFrameGradient(frameBottom(60)));
+		for (const l of branchLines) assert.equal(/\x1b\[(?:4[0-7]|48;)/.test(l), false);
+
+		const compLines = compaction.render(60);
+		assert.equal(compLines[0], renderSakuraFrameGradient(frameTop("◇ COMPACTION", 60)));
+		assert.equal(compLines.at(-1), renderSakuraFrameGradient(frameBottom(60)));
+
+		const skillLines = skill.render(60);
+		assert.equal(skillLines[0], renderSakuraFrameGradient(frameTop("◇ SKILL · DEEP RESEARCH", 60)));
+		assert.equal(skillLines.at(-1), renderSakuraFrameGradient(frameBottom(60)));
+
+		// Clicking top border or left rail does not toggle skill expansion.
+		assert.equal((skill as unknown as { expanded: boolean }).expanded, false);
+		assert.equal(
+			skill.handleMouse({ type: "click", button: "left", x: 5, y: 0, width: 60, height: skillLines.length } as never),
+			undefined,
+		);
+		assert.equal(
+			skill.handleMouse({ type: "click", button: "left", x: 0, y: 2, width: 60, height: skillLines.length } as never),
+			undefined,
+		);
+		assert.equal((skill as unknown as { expanded: boolean }).expanded, false);
+
+		// Clicking inside the framed body toggles expansion through remapped coordinates.
+		const hit = skill.handleMouse({
+			type: "click",
+			button: "left",
+			x: 6,
+			y: 2,
+			width: 60,
+			height: skillLines.length,
+		} as never) as { handled?: boolean } | undefined;
+		assert.equal(hit?.handled, true);
+		assert.equal((skill as unknown as { expanded: boolean }).expanded, true);
+		const expandedLines = skill.render(60);
+		assert.ok(expandedLines.map(strip).join("\n").includes("Skill prompt body"));
+	} finally {
+		cleanup();
+		setColorMode(previous);
+		initTheme("dark");
+	}
 });
 
