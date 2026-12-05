@@ -967,7 +967,7 @@ test("custom extension messages (e.g. [lsp-diagnostics]) render in transparent S
 		initTheme("dark");
 		customTheme = new Theme(
 			{
-				customMessageLabel: "#c7b8f5",
+				customMessageLabel: "#ff4466",
 				customMessageText: "#f0e6f5",
 				muted: "#778899",
 				text: "#ffffff",
@@ -1004,8 +1004,13 @@ test("custom extension messages (e.g. [lsp-diagnostics]) render in transparent S
 			assert.equal(visibleWidth(first[i]!), 76, `row ${i} fits width`);
 			assert.equal(/\x1b\[(?:4[0-7]|48;)/.test(first[i]!), false, `row ${i} strips customMessageBg`);
 		}
+		const skyLeftRail = paintFg([159, 211, 242], "┃ ", "truecolor");
 		for (let i = 2; i < first.length - 1; i++) {
-			assert.ok(first[i]!.startsWith(customTheme.fg("customMessageLabel", "┃ ")));
+			assert.ok(
+				first[i]!.startsWith(skyLeftRail),
+				"custom message left rail stays neutral sky blue (#9FD3F2) instead of reddish theme token",
+			);
+			assert.equal(first[i]!.startsWith(customTheme.fg("customMessageLabel", "┃ ")), false);
 			assert.ok(first[i]!.endsWith("\x1b[38;2;159;211;242m│\x1b[39m"));
 		}
 		const plainBody = first.slice(2, -1).map(strip).join("\n");
@@ -1013,10 +1018,10 @@ test("custom extension messages (e.g. [lsp-diagnostics]) render in transparent S
 		assert.match(plainBody, /Automatic LSP diagnostics after edits:/);
 		assert.match(plainBody, /typescript-language-server/);
 
-		// Theme switch updates left rail and invalidates cache.
+		// Theme switch with a different panel background invalidates cache while keeping sky-blue rail.
 		customTheme = new Theme(
 			{
-				customMessageLabel: "#38bdf8",
+				customMessageLabel: "#cc3355",
 				customMessageText: "#ffffff",
 				muted: "#778899",
 				text: "#ffffff",
@@ -1026,28 +1031,20 @@ test("custom extension messages (e.g. [lsp-diagnostics]) render in transparent S
 			"truecolor",
 		);
 		const rethemed = lsp.render(76);
-		assert.notEqual(rethemed, first, "theme change invalidates custom card cache");
-		assert.ok(rethemed[2]!.startsWith(customTheme.fg("customMessageLabel", "┃ ")));
+		assert.notEqual(rethemed, first, "panel background change invalidates custom card cache");
+		assert.ok(rethemed[2]!.startsWith(skyLeftRail));
 
-		// Empty customMessageLabel falls back to Sakura lavender (#C7B8F5) instead of white.
-		customTheme = new Theme(
-			{
-				customMessageLabel: "",
-				customMessageText: "#ffffff",
-				muted: "#778899",
-				text: "#ffffff",
-				thinkingXhigh: "#998877",
-			} as never,
-			{ customMessageBg: "#223344", selectedBg: "#111111" } as never,
-			"truecolor",
-		);
-		const fallbackRail = lsp.render(76);
-		assert.ok(fallbackRail[2]!.startsWith(paintFg([199, 184, 245], "┃ ", "truecolor")));
+		// 256color mode adapts the sky-blue left rail cleanly.
+		setColorMode("256color");
+		const color256Lines = lsp.render(76);
+		assert.notEqual(color256Lines, rethemed);
+		assert.ok(color256Lines[2]!.startsWith(paintFg([159, 211, 242], "┃ ", "256color")));
+		setColorMode("truecolor");
 
 		// Fullscreen auto-scrollbar right inset reserves 1 column cleanly.
 		inset = 1;
 		const insetLines = lsp.render(76);
-		assert.notEqual(insetLines, fallbackRail);
+		assert.notEqual(insetLines, rethemed);
 		assert.equal(visibleWidth(insetLines[1]!), 75);
 		assert.equal(visibleWidth(insetLines.at(-1)!), 75);
 		for (let i = 2; i < insetLines.length - 1; i++) {

@@ -421,7 +421,7 @@ test("live mid-session theme and colorMode swaps immediately repaint editor, foo
 	const customLines = CustomMessageComponent.prototype.render.call(customMsg, 40);
 	const customJoined = customLines.join("\n");
 	assert.ok(customJoined.replace(/\x1b\[[0-9;]*m/g, "").includes("◇ LSP DIAGNOSTICS"), customJoined);
-	assert.ok(customJoined.includes("<B:customMessageLabel>"), customJoined);
+	assert.ok(customJoined.includes("\x1b[38;5;153m┃ \x1b[39m"), customJoined);
 
 	// Switching to a monochrome theme immediately switches colorMode to "none" and drops theme styling.
 	(session.ctx.ui as { theme: unknown }).theme = themeNone;

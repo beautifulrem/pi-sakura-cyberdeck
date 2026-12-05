@@ -812,10 +812,15 @@ test("Macaron 10-cell context gauge transitions cleanly across normal, warning, 
 		const warningFilledEnd = warningLine.indexOf("\x1b[39m");
 		assert.ok(warningFilledEnd > 0);
 		const warningFilledRgbs = extractTruecolorFg(warningLine.slice(warningLine.indexOf("["), warningFilledEnd));
-		assert.ok(warningFilledRgbs.length > 0);
-		for (const [r, g, b] of warningFilledRgbs) {
-			assert.ok(r >= 243 && g >= 217 && b <= 160, `warning filled RGB in butter range, got (${r},${g},${b})`);
-		}
+		assert.ok(warningFilledRgbs.length >= 4, "warning gauge keeps multi-stop Sakura Macaron gradient");
+		assert.ok(
+			warningFilledRgbs[0]![0]! > warningFilledRgbs[0]![2]!,
+			`warning gauge starts sakura pink, got (${warningFilledRgbs[0]!.join(",")})`,
+		);
+		assert.ok(
+			warningFilledRgbs.at(-1)![2]! > warningFilledRgbs.at(-1)![0]!,
+			`warning gauge ends sky blue, got (${warningFilledRgbs.at(-1)!.join(",")})`,
+		);
 
 		driver.setContextUsage({ tokens: 190_000, contextWindow: 200_000, percent: 95 });
 		driver.setLeafId("leaf-95");
@@ -828,13 +833,15 @@ test("Macaron 10-cell context gauge transitions cleanly across normal, warning, 
 		assert.equal(errorLine.includes("░"), false, "95% error gauge has zero unfilled cells");
 		assert.ok(errorLine.includes("38;2;255;143;163m"), "error text uses coral #FF8FA3");
 		const errorFilledRgbs = extractTruecolorFg(errorLine.slice(errorLine.indexOf("["), errorLine.indexOf("]")));
-		assert.ok(errorFilledRgbs.length > 0);
-		for (const [r, g, b] of errorFilledRgbs) {
-			assert.ok(
-				r === 255 && g >= 143 && g <= 165 && b >= 163 && b <= 180,
-				`error filled RGB in coral range, got (${r},${g},${b})`,
-			);
-		}
+		assert.ok(errorFilledRgbs.length >= 4, "error gauge keeps multi-stop Sakura Macaron gradient");
+		assert.ok(
+			errorFilledRgbs[0]![0]! > errorFilledRgbs[0]![2]!,
+			`error gauge starts sakura pink, got (${errorFilledRgbs[0]!.join(",")})`,
+		);
+		assert.ok(
+			errorFilledRgbs.at(-1)![2]! > errorFilledRgbs.at(-1)![0]!,
+			`error gauge ends sky blue, got (${errorFilledRgbs.at(-1)!.join(",")})`,
+		);
 	} finally {
 		await driver?.dispose();
 		sandbox.cleanup();

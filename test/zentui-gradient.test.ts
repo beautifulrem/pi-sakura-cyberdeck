@@ -121,6 +121,40 @@ test("renderMacaronGauge uses single-span unfilled track, trailing reset, and st
 	assert.ok(animatedGauge.endsWith("\x1b[39m"));
 });
 
+test("renderMacaronGauge keeps the Sakura Macaron gradient across normal, warning, and error tiers", (t) => {
+	const savedMode = getColorMode();
+	t.after(() => setColorMode(savedMode));
+	setColorMode("truecolor");
+
+	for (const [percent, tier] of [
+		[40, "normal"],
+		[75, "warning"],
+		[95, "error"],
+	] as const) {
+		const gauge = renderMacaronGauge(percent, 10, { tier });
+		const filledEnd = gauge.indexOf("\x1b[39m");
+		assert.ok(filledEnd > 0);
+		const rgbs = Array.from(gauge.slice(0, filledEnd).matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/g), (m) => [
+			Number(m[1]),
+			Number(m[2]),
+			Number(m[3]),
+		]);
+		assert.ok(rgbs.length >= 3, `${tier} (${percent}%) must render multi-stop Sakura gradient`);
+		const first = rgbs[0]!;
+		const last = rgbs.at(-1)!;
+		assert.ok(first[0]! > first[2]!, `${tier} starts warm sakura pink, got ${first.join(",")}`);
+		assert.ok(last[2]! > last[0]!, `${tier} ends cool sky blue, got ${last.join(",")}`);
+	}
+	assert.equal(
+		renderMacaronGauge(75, 10, { tier: "warning" }),
+		renderMacaronGauge(75, 10, { tier: "normal" }),
+	);
+	assert.equal(
+		renderMacaronGauge(95, 10, { tier: "error" }),
+		renderMacaronGauge(95, 10, { tier: "normal" }),
+	);
+});
+
 test("renderSakuraGradient cache namespace never collides with open or frame gradient entries", (t) => {
 	const savedMode = getColorMode();
 	t.after(() => setColorMode(savedMode));

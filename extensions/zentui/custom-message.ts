@@ -1,6 +1,6 @@
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { type ColorMode, getColorMode, paintFg, type RGB } from "../shared/color";
+import { type ColorMode, getColorMode, paintFg } from "../shared/color";
 import { normalizeWidth, resolveRightInset, sameLines } from "../shared/tui-context";
 import {
 	type CardMouseCapture,
@@ -22,10 +22,9 @@ import {
 	panelBgSignature,
 } from "./panel-bg";
 import { installPrototypePatch } from "./prototype-patch-registry";
-import { safeThemeFg } from "./style";
 
 /**
- * Extension and system message card chrome: Sakura gradient rounded frame + lavender/theme rail
+ * Extension and system message card chrome: Sakura gradient rounded frame + neutral sky-blue rail
  * around Pi's `CustomMessageComponent` (used by extensions such as `@spences10/pi-lsp`'s
  * `[lsp-diagnostics]`, `pi.sendMessage`, and custom message renderers) as well as Pi's sibling
  * `customMessageBg` cards (`BranchSummaryMessageComponent`, `CompactionSummaryMessageComponent`,
@@ -50,15 +49,11 @@ type CustomMessageCard = {
 	innerWidth: number;
 	label: string;
 	colorMode: ColorMode;
-	railStyle: string;
 	bgSignature: string;
 	prefix: number;
 	inner: readonly string[];
 	lines: string[];
 };
-
-// Fallback left rail when no active theme is available (sakura-macaron.json lavender #C7B8F5).
-const CUSTOM_RAIL_RGB: RGB = [199, 184, 245];
 
 const ANSI_ESCAPE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g;
 const LINE_BREAK_OR_TAB = /[\r\n\t]+/g;
@@ -76,29 +71,17 @@ export function formatCustomCardLabel(raw: unknown, fallback = "MESSAGE"): strin
 	return clean ? clean.toUpperCase() : fallback;
 }
 
-function customLeftRail(theme: Theme | undefined, colorMode: ColorMode): string {
-	if (colorMode === "none") return LEFT_RAIL;
-	if (theme) {
-		const styled = safeThemeFg(theme, "customMessageLabel", LEFT_RAIL);
-		const isUnstyled =
-			styled === LEFT_RAIL ||
-			styled === `${LEFT_RAIL}\x1b[39m` ||
-			styled === `\x1b[39m${LEFT_RAIL}\x1b[39m` ||
-			styled === `\x1b[0m${LEFT_RAIL}\x1b[39m`;
-		if (!isUnstyled) return styled;
-	}
-	return paintFg(CUSTOM_RAIL_RGB, LEFT_RAIL, colorMode);
-}
-
 function buildCustomCard(
 	inner: readonly string[],
 	prefix: number,
 	width: number,
 	label: string,
-	left: string,
 	colorMode: ColorMode,
 	bgWrappers: readonly PanelBgWrapper[],
 ): string[] {
+	// External plugin/custom messages do not expose an explicit success/failure status, so keep
+	// the left rail neutral sky blue (#9FD3F2) instead of theme tokens that can read as red/error.
+	const left = paintFg(FRAME_RGB, LEFT_RAIL, colorMode);
 	const right = paintFg(FRAME_RGB, RIGHT_RAIL, colorMode);
 	const lines: string[] = inner.slice(0, prefix);
 	lines.push(renderSakuraFrameGradient(frameTop(label, width)));
@@ -159,7 +142,6 @@ export function patchCustomMessagePrototype(
 			const label = labelFor(receiver as CustomMessageRuntime);
 			const theme = getTheme?.();
 			const colorMode = getColorMode();
-			const railStyle = customLeftRail(theme, colorMode);
 			const bgWrappers = collectPanelBgWrappers(CUSTOM_MESSAGE_BG_TOKENS, theme);
 			const bgSignature = panelBgSignature(bgWrappers);
 			const cached = cards.get(receiver as object);
@@ -169,20 +151,18 @@ export function patchCustomMessagePrototype(
 				cached.innerWidth === innerWidth &&
 				cached.label === label &&
 				cached.colorMode === colorMode &&
-				cached.railStyle === railStyle &&
 				cached.bgSignature === bgSignature &&
 				sameLines(cached.inner, lines)
 			) {
 				return cached.lines;
 			}
 
-			const rendered = buildCustomCard(lines, prefix, cardWidth, label, railStyle, colorMode, bgWrappers);
+			const rendered = buildCustomCard(lines, prefix, cardWidth, label, colorMode, bgWrappers);
 			cards.set(receiver as object, {
 				width,
 				innerWidth,
 				label,
 				colorMode,
-				railStyle,
 				bgSignature,
 				prefix,
 				inner: lines,

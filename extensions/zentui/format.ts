@@ -423,7 +423,7 @@ export function buildContextDisplayLabel(options: {
 	asciiGauge?: boolean;
 	/** 0..1 pulse phase for macaron shimmer. */
 	phase?: number;
-	/** Align gauge palette with warning/error text tier. */
+	/** Context threshold tier (passed through to gauge options). */
 	tier?: GaugeTier;
 }): string {
 	const {

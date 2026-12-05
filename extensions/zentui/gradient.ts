@@ -160,16 +160,15 @@ export function renderSakuraFrameGradient(text: string): string {
 	return renderSakuraGradient(text);
 }
 
-/** Context fill palettes — stay macaron, shift with severity. */
+/** Context severity tier (retained on gauge options for API compatibility). */
 export type GaugeTier = "normal" | "warning" | "error";
 
-const WARNING_FILL: RGB = [243, 217, 139]; // solid butter — no pink end that looks "healthy"
-const ERROR_FILL: RGB = [255, 143, 163]; // solid coral
 const GAUGE_TRACK: RGB = [180, 168, 184]; // soft lilac track, readable on light + dark
 
 /**
- * Macaron gauge body (no frame). Fill walks the sakura palette for the normal
- * tier and uses a solid warning/error color otherwise; soft hotspot with phase.
+ * Macaron gauge body (no frame). Filled cells always walk the Sakura Macaron theme gradient
+ * across the entire 0%–100% range (with a soft traveling hotspot when `phase` animates),
+ * while severity shifts stay on the adjacent percentage label.
  */
 export function renderMacaronGauge(
 	percent: number,
@@ -184,10 +183,8 @@ export function renderMacaronGauge(
 
 	const phase =
 		typeof options.phase === "number" && Number.isFinite(options.phase) ? options.phase : 0;
-	const safeTier: GaugeTier =
-		options.tier === "warning" || options.tier === "error" ? options.tier : "normal";
 
-	const cacheKey = phase === 0 ? `${cells}\0${filled}\0${safeTier}` : undefined;
+	const cacheKey = phase === 0 ? `${cells}\0${filled}` : undefined;
 	if (cacheKey !== undefined) {
 		const cached = gaugeCacheGet(cacheKey, mode);
 		if (cached !== undefined) return cached;
@@ -197,12 +194,10 @@ export function renderMacaronGauge(
 	if (filled > 0) {
 		let lastAnsi = "";
 		for (let i = 0; i < filled; i++) {
-			const base =
-				safeTier === "warning"
-					? WARNING_FILL
-					: safeTier === "error"
-						? ERROR_FILL
-						: sampleSakuraGradient(cells <= 1 ? 0 : i / Math.max(1, filled - 1), phase * 0.2);
+			const base = sampleSakuraGradient(
+				cells <= 1 ? 0 : i / Math.max(1, filled - 1),
+				phase * 0.2,
+			);
 			const wave = 0.5 + 0.5 * Math.sin((i / cells + phase) * Math.PI * 2);
 			const ansi = fgAnsi(mixRgb(base, [255, 252, 250], wave * 0.15), mode);
 			if (ansi !== lastAnsi) {
