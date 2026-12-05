@@ -36,7 +36,7 @@ pi install npm:pi-sakura-cyberdeck
 ## 亮点
 
 - **底栏**：上下文用量条、token 和费用统计与 Pi 自带底栏一致；显示 git 分支和运行时版本。`/zentui pulse on` 可在工作时让渐变动起来。
-- **工具卡片**：标题一条连续的樱花渐变，状态始终写明（`RUNNING` / `COMPLETE` / `FAILED`）；`edit` 显示 `+N −M` 行数；工具输出保持 Pi 原样，不重新上色。
+- **工具与插件卡片**：工具卡片与插件/系统自定义消息（如 `[lsp-diagnostics]`、`[branch]`、`[compaction]`、`[skill]`）统一套用樱花渐变圆角框与透明内底；工具标题始终写明状态（`RUNNING` / `COMPLETE` / `FAILED`），`edit` 显示 `+N −M` 行数；正文输出保持 Pi 与插件原样，不重新上色。
 - **Bash 命令头**：用 `❯` 提示符和 Pi 自带的 Shell 语法高亮，长命令折叠成五行。
 - **Thought trail**：把可见的思考过程压缩成树状摘要，每段一行；只影响显示，模型上下文保持完整。模型（常见于 Gemini）把推理写进正文的 `<thinking>…</thinking>` 也会显示为 Thought trail。
 
@@ -50,7 +50,7 @@ pi install npm:pi-sakura-cyberdeck
 
 ## 只加载部分组件
 
-在 `~/.pi/agent/settings.json` 里把包来源写成对象，可以按需过滤。`source` 保持你设置里原来的写法（比如 Git 来源，或者 `npm:pi-sakura-cyberdeck@1.5.6` 这样锁定版本的写法）；改了它就等于装了另一个包，而不是过滤现有的这个。
+在 `~/.pi/agent/settings.json` 里把包来源写成对象，可以按需过滤。`source` 保持你设置里原来的写法（比如 Git 来源，或者 `npm:pi-sakura-cyberdeck@1.5.7` 这样锁定版本的写法）；改了它就等于装了另一个包，而不是过滤现有的这个。
 
 ```jsonc
 {

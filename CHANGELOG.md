@@ -3,6 +3,36 @@
 All notable changes to pi-sakura-cyberdeck. Pi >= 1.5.0 shows new package entries
 once after updating; run `/sakura-changelog` on any supported Pi to read this file.
 
+## [1.5.7] - 2026-12-06
+
+### Highlights
+
+- **Sky-blue running tool rail**: running tool cards once again render their left vertical status
+  bar in Sakura sky blue (`#9FD3F2`) across every Pi theme instead of turning white when a theme
+  maps `toolTitle` to neutral foreground text.
+- **Framed extension & system message cards**: custom plugin messages (`CustomMessageComponent`,
+  such as `[lsp-diagnostics]`) and Pi's sibling summary/skill cards (`[branch]`, `[compaction]`,
+  `[skill]`) now share the transparent Sakura gradient card frame.
+
+### Added
+
+- **Custom & system message card framing** (`extensions/zentui/custom-message.ts`,
+  `extensions/zentui/card-frame.ts`): frames Pi's `CustomMessageComponent` (both default boxes and
+  `registerMessageRenderer` outputs), `BranchSummaryMessageComponent`,
+  `CompactionSummaryMessageComponent` and `SkillInvocationMessageComponent` in matching rounded
+  Sakura→sky gradient cards with a theme `customMessageLabel` left rail (falling back to lavender
+  `#C7B8F5`), transparent interiors (`customMessageBg` / `tool*Bg` outer panel fills stripped),
+  wide-row clipping, unclosed-SGR termination, terminal image-row preservation, fullscreen `auto`
+  scrollbar clearance, and remapped mouse click/drag coordinates.
+
+### Fixed
+
+- **White left rail on running tool cards**: commit `160ca51` mapped the running tool status rail
+  to Pi's `toolTitle` token, which is neutral foreground text on Pi's built-in `system`, `dark`
+  and `light` themes. Running tool cards now paint the left rail in sky blue (`#9FD3F2`, adapting
+  to 256-color and `NO_COLOR`), while settled cards continue following the active theme's
+  `success` and `error` tokens.
+
 ## [1.5.6] - 2026-12-06
 
 ### Highlights

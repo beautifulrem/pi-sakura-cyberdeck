@@ -18,7 +18,7 @@ Then pick the theme in `/settings` → **sakura-macaron** and restart Pi once. D
   <sub>Real Pi 1.5.2 session rendered by this pack (scripted demo model; GohuFont uni14 Nerd Font Mono).</sub>
 </p>
 
-**v1.5.6** — transparent user message and tool card interiors across all Pi themes, plus compaction-aware footer context budgets honoring Pi's `compaction.reserveTokens` and `modelOverrides`. See [what changed](#156).
+**v1.5.7** — sky-blue running tool rails across every Pi theme, plus transparent Sakura cards for extension custom messages (`[lsp-diagnostics]`, etc.) and `[branch]` / `[compaction]` / `[skill]` cards. See [what changed](#157).
 
 ## What’s inside
 
@@ -73,7 +73,8 @@ Other editor extensions (e.g. `pi-fff`) keep their input and autocomplete inside
 ```
 
 - Sent prompts keep Sakura gradient borders in both color-source modes; `colorSources.userMessages` controls the rail, not the gradient frame
-- Tool cards: one continuous Sakura gradient across the whole title (rules, status symbol/text and diff counts); semantic status rail (`toolTitle` running / `success` done / `error` failed); result output stays Pi’s own render, byte-for-byte
+- Tool cards: one continuous Sakura gradient across the whole title (rules, status symbol/text and diff counts); status rail (sky blue while running, active theme `success` when done, `error` on failure); result output stays Pi’s own render, byte-for-byte
+- Extension & system message cards (`CustomMessageComponent` such as `[lsp-diagnostics]`, plus `[branch]`, `[compaction]` and `[skill]`): framed in matching Sakura gradient cards with a theme `customMessageLabel` left rail, transparent interiors across themes, wide-row clipping, image-row safety and remapped click-to-expand
 - Status label always carries the state: `◆ READ · RUNNING`, `✓ READ · COMPLETE`, `× READ · FAILED`
 - Diff results (`edit`) add their `+N −M` line counts from Pi's own result diff (`details.diff`); other tools never show a count
 - Bash headers use `❯`, not `$`: `❯ cd pi-sakura-cyberdeck && npm run typecheck && npm test (timeout 120s)`
@@ -147,9 +148,9 @@ Restart Pi after updating. Pi **>= 1.5.0** shows what changed under **Extension 
 Pi does not push package updates automatically. Users who pinned a version, tag or commit must explicitly select the new version:
 
 ```bash
-pi install npm:pi-sakura-cyberdeck@1.5.6
+pi install npm:pi-sakura-cyberdeck@1.5.7
 # or
-pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.6
+pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.7
 ```
 
 Notes for 1.2.0:
@@ -175,7 +176,7 @@ Or start with `pi --tui-mode fullscreen`. Pack styling (editor chrome, footer, s
 
 ### Load only some pieces
 
-Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.6`); changing it installs a different package rather than filtering the one you have.
+Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.7`); changing it installs a different package rather than filtering the one you have.
 
 ```jsonc
 {
@@ -239,20 +240,20 @@ Avoid stacking with `pi-zentui`, `pi-powerline-footer`, stock `pi-claude-shimmer
 
 Full history: [CHANGELOG.md](CHANGELOG.md) (also available in Pi via `/sakura-changelog`).
 
-### 1.5.6
+### 1.5.7
 
-- Transparent card interiors on every Pi theme: framed user messages and tool cards now strip Pi's
-  outer theme panel background fill (`userMessageBg`, `toolPendingBg`, `toolSuccessBg`,
-  `toolErrorBg`) so borders stay transparent on `system`, `dark`, `light` and custom themes while
-  preserving foreground styling, OSC 133 markers, image rows and tool output's own ANSI backgrounds.
-- Compaction-aware footer context budget: when Pi's `compaction.modelOverrides` or
-  `compaction.reserveTokens` is configured and auto-compaction is enabled, the footer context
-  window, percentage, Macaron gauge and threshold color tier reflect `contextWindow - reserveTokens`
-  and update live across settings toggles and model switches.
+- Sky-blue running tool rail: running tool cards always paint their left vertical status bar in
+  Sakura sky blue (`#9FD3F2`) instead of inheriting neutral `toolTitle` text on themes like
+  `system`, `dark` and `light`, while completed/failed cards keep following theme `success` and
+  `error`.
+- Extension & system message cards: `CustomMessageComponent` (such as `[lsp-diagnostics]` and
+  custom `registerMessageRenderer` widgets) plus `[branch]`, `[compaction]` and `[skill]` cards
+  now render inside matching transparent Sakura gradient cards with wide-row clipping, image-row
+  safety, scrollbar clearance and remapped click/drag handling.
 
 ### Earlier versions
 
-See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.5.
+See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.6.
 
 ## Development
 
