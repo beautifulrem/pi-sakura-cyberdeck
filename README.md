@@ -18,7 +18,7 @@ Then pick the theme in `/settings` → **sakura-macaron** and restart Pi once. D
   <sub>Real Pi 1.5.2 session rendered by this pack (scripted demo model; GohuFont uni14 Nerd Font Mono).</sub>
 </p>
 
-**v1.5.5** — linear sakura→sky frame gradients, fullscreen `auto` scrollbar clearance so tool card right borders stay intact, and updated preview screenshots. See [what changed](#155).
+**v1.5.6** — transparent user message and tool card interiors across all Pi themes, plus compaction-aware footer context budgets honoring Pi's `compaction.reserveTokens` and `modelOverrides`. See [what changed](#156).
 
 ## What’s inside
 
@@ -147,9 +147,9 @@ Restart Pi after updating. Pi **>= 1.5.0** shows what changed under **Extension 
 Pi does not push package updates automatically. Users who pinned a version, tag or commit must explicitly select the new version:
 
 ```bash
-pi install npm:pi-sakura-cyberdeck@1.5.5
+pi install npm:pi-sakura-cyberdeck@1.5.6
 # or
-pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.5
+pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.6
 ```
 
 Notes for 1.2.0:
@@ -175,7 +175,7 @@ Or start with `pi --tui-mode fullscreen`. Pack styling (editor chrome, footer, s
 
 ### Load only some pieces
 
-Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.5`); changing it installs a different package rather than filtering the one you have.
+Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.6`); changing it installs a different package rather than filtering the one you have.
 
 ```jsonc
 {
@@ -239,19 +239,20 @@ Avoid stacking with `pi-zentui`, `pi-powerline-footer`, stock `pi-claude-shimmer
 
 Full history: [CHANGELOG.md](CHANGELOG.md) (also available in Pi via `/sakura-changelog`).
 
-### 1.5.5
+### 1.5.6
 
-- Linear sakura→sky frame gradients: `renderSakuraFrameGradient` now runs linearly from sakura
-  pink (`#F2A7C6`) on the left to sky blue (`#9FD3F2`) on the right (matching the editor and header),
-  and tool card right rails (`│`) use sky blue so `╮`, `│` and `╯` connect seamlessly.
-- Fullscreen `auto` scrollbar clearance: tool cards and user message hairlines now reserve 1
-  right-edge column under Pi's fullscreen `auto` scrollbar mode so the scrollbar no longer overwrites
-  card right borders, while keeping `"always"`, `"hidden"` and `regular` mode untouched.
-- Updated README and social preview screenshots to match the linear borders and sky-blue right rails.
+- Transparent card interiors on every Pi theme: framed user messages and tool cards now strip Pi's
+  outer theme panel background fill (`userMessageBg`, `toolPendingBg`, `toolSuccessBg`,
+  `toolErrorBg`) so borders stay transparent on `system`, `dark`, `light` and custom themes while
+  preserving foreground styling, OSC 133 markers, image rows and tool output's own ANSI backgrounds.
+- Compaction-aware footer context budget: when Pi's `compaction.modelOverrides` or
+  `compaction.reserveTokens` is configured and auto-compaction is enabled, the footer context
+  window, percentage, Macaron gauge and threshold color tier reflect `contextWindow - reserveTokens`
+  and update live across settings toggles and model switches.
 
 ### Earlier versions
 
-See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.4.
+See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.5.
 
 ## Development
 

@@ -3,6 +3,39 @@
 All notable changes to pi-sakura-cyberdeck. Pi >= 1.5.0 shows new package entries
 once after updating; run `/sakura-changelog` on any supported Pi to read this file.
 
+## [1.5.6] - 2026-12-06
+
+### Highlights
+
+- **Transparent card interiors across all Pi themes**: framed user messages and tool cards now stay
+  transparent on Pi's `system`, `dark`, `light` and custom themes instead of painting a solid
+  panel fill inside Sakura borders.
+- **Compaction-aware footer context budget**: when Pi's `compaction.modelOverrides` or
+  `compaction.reserveTokens` is configured and auto-compaction is enabled, the footer context
+  gauge, percentage and color tier now track the effective usable budget (`contextWindow - reserveTokens`).
+
+### Added
+
+- **Compaction-aware footer context budget**: Zentui reads explicitly configured Pi compaction
+  reserves (`compaction.modelOverrides["provider/modelId"].reserveTokens`, falling back to
+  top-level `compaction.reserveTokens`) via `pi.getSettings()` when `compaction.enabled` is not
+  `false`, subtracting the reserve from the model's context window and recalculating the footer
+  percentage, gauge fill and warning/error tiers against the effective budget (including live
+  streaming usage, post-compaction `?` states and routed virtual models). Unconfigured setups and
+  `compaction.enabled: false` keep the raw model window unchanged; toggling auto-compaction or
+  switching models invalidates the footer frame cache immediately.
+
+### Fixed
+
+- **Solid panel backgrounds inside framed cards**: Pi's `UserMessageComponent` and
+  `ToolExecutionComponent` wrap rendered rows with `userMessageBg`, `toolPendingBg`,
+  `toolSuccessBg` or `toolErrorBg`, which painted colored rectangles inside Zentui's borders
+  whenever Pi used a theme with non-transparent panel fills (such as Pi's default `system`,
+  `dark` or `light` themes). Zentui now strips only the active theme's matching outer panel
+  wrapper (`extensions/zentui/panel-bg.ts`) while preserving foreground styles, OSC 133 prompt
+  markers, terminal image rows and tool output's own ANSI backgrounds, and invalidates card caches
+  on live theme switches.
+
 ## [1.5.5] - 2026-12-03
 
 ### Highlights
