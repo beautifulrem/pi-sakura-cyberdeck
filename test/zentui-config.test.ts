@@ -256,3 +256,13 @@ test("saveExtensionStatusPlacement and saveExtensionStatusColorMode reject inval
 	assert.throws(() => saveExtensionStatusPlacement("", "top" as never, corruptPath), /Refusing to save/);
 	assert.throws(() => saveExtensionStatusColorMode("   ", "rainbow" as never, corruptPath), /Refusing to save/);
 });
+
+test("oversized refresh intervals do not overflow Node timers and malformed hash lengths fall back", () => {
+	const config = mergeConfig({
+		projectRefreshIntervalMs: Number.MAX_SAFE_INTEGER,
+		gitCommit: { hashLength: { toString: "invalid" } },
+	});
+	assert.equal(config.projectRefreshIntervalMs, 2_147_483_647);
+	assert.equal(config.gitCommit.hashLength, defaultConfig.gitCommit.hashLength);
+	assert.equal(mergeConfig({ projectRefreshIntervalMs: 0 }).projectRefreshIntervalMs, 0);
+});

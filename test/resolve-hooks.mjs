@@ -11,8 +11,8 @@ const hosts = {
 	"@earendil-works/pi-ai": new URL("node_modules/@earendil-works/pi-ai/", piRoot),
 };
 
-export async function resolve(specifier, context, nextResolve) {
-	const host = hosts[specifier];
+export function resolve(specifier, context, nextResolve) {
+	const host = Object.hasOwn(hosts, specifier) && hosts[specifier];
 	if (host) {
 		return nextResolve(specifier, { ...context, parentURL: new URL("package.json", host).href });
 	}

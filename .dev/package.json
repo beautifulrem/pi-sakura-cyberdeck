@@ -1,0 +1,13 @@
+{
+  "name": "sakura-dev",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "minimatch@>=11.0.6 <11.0.10": "11.0.12"
+  }
+}

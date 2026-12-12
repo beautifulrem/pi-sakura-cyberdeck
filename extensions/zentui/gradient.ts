@@ -1,3 +1,4 @@
+import { LruCache } from "../shared/lru-cache";
 import { fgAnsi, getColorMode, paintFg, type RGB } from "../shared/color";
 import { mixRgb, normalizeWidth, sampleGradientStops } from "../shared/tui-context";
 
@@ -15,14 +16,9 @@ const SAKURA_MACARON_STOPS: readonly RGB[] = [
 
 const RESET = "\x1b[0m";
 const FG_RESET = "\x1b[39m";
-const GRADIENT_CACHE_LIMIT = 256;
-const GAUGE_CACHE_LIMIT = 64;
-/** LRU of static (phase 0) gradients; animated frames are never cached. */
-const gradientCache = new Map<string, string>();
-let gradientCacheMode = getColorMode();
-/** Dedicated LRU of static (phase 0) gauges so gradientCacheSize() semantics stay untouched. */
-const gaugeCache = new Map<string, string>();
-let gaugeCacheMode = getColorMode();
+// Only static output is cached. Gauges cannot evict full text gradients.
+const gradientCache = new LruCache<string>(256);
+const gaugeCache = new LruCache<string>(64);
 
 /** Soft period for footer shimmer / pulse (ms). */
 const FOOTER_PULSE_PERIOD_MS = 1800;
@@ -48,52 +44,6 @@ export function splitGraphemes(text: string): string[] {
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII range check
 	if (/^[\x00-\x7f]*$/.test(text) || !graphemeSegmenter) return [...text];
 	return Array.from(graphemeSegmenter.segment(text), (part) => part.segment);
-}
-
-function cacheGet(key: string): string | undefined {
-	const mode = getColorMode();
-	if (mode !== gradientCacheMode) {
-		gradientCache.clear();
-		gradientCacheMode = mode;
-		return undefined;
-	}
-	const cached = gradientCache.get(key);
-	if (cached !== undefined) {
-		// Refresh recency (Map preserves insertion order).
-		gradientCache.delete(key);
-		gradientCache.set(key, cached);
-	}
-	return cached;
-}
-
-function cacheSet(key: string, value: string): void {
-	if (gradientCache.size >= GRADIENT_CACHE_LIMIT) {
-		const oldest = gradientCache.keys().next().value;
-		if (oldest !== undefined) gradientCache.delete(oldest);
-	}
-	gradientCache.set(key, value);
-}
-
-function gaugeCacheGet(key: string, mode: ReturnType<typeof getColorMode>): string | undefined {
-	if (mode !== gaugeCacheMode) {
-		gaugeCache.clear();
-		gaugeCacheMode = mode;
-		return undefined;
-	}
-	const cached = gaugeCache.get(key);
-	if (cached !== undefined) {
-		gaugeCache.delete(key);
-		gaugeCache.set(key, cached);
-	}
-	return cached;
-}
-
-function gaugeCacheSet(key: string, value: string): void {
-	if (gaugeCache.size >= GAUGE_CACHE_LIMIT) {
-		const oldest = gaugeCache.keys().next().value;
-		if (oldest !== undefined) gaugeCache.delete(oldest);
-	}
-	gaugeCache.set(key, value);
 }
 
 /** Test helper: current number of cached gradient strings. */
@@ -130,25 +80,27 @@ function paintPositions(text: string, colorAt: (position: number) => RGB, reset 
  * the line (e.g. a colored rail followed by body text).
  */
 export function renderSakuraGradientOpen(text: string): string {
-	if (!text || getColorMode() === "none") return text;
-	const cacheKey = `\0open\0${text}`;
-	const cached = cacheGet(cacheKey);
+	const mode = getColorMode();
+	if (!text || mode === "none") return text;
+	const cacheKey = `${mode}\0open\0${text}`;
+	const cached = gradientCache.get(cacheKey);
 	if (cached !== undefined) return cached;
 	const rendered = paintPositions(text, (pos) => sampleSakuraGradient(pos), false);
-	cacheSet(cacheKey, rendered);
+	gradientCache.set(cacheKey, rendered);
 	return rendered;
 }
 
 /** Render Sakura → sky gradient. Optional phase shifts the stops for shimmer. */
 export function renderSakuraGradient(text: string, phase = 0): string {
-	if (!text || getColorMode() === "none") return text;
+	const mode = getColorMode();
+	if (!text || mode === "none") return text;
 	const safePhase = Number.isFinite(phase) ? phase : 0;
 	if (safePhase !== 0) return paintPositions(text, (pos) => sampleSakuraGradient(pos, safePhase));
-	const cacheKey = `\0lin\0${text}`;
-	const cached = cacheGet(cacheKey);
+	const cacheKey = `${mode}\0lin\0${text}`;
+	const cached = gradientCache.get(cacheKey);
 	if (cached !== undefined) return cached;
 	const rendered = paintPositions(text, (pos) => sampleSakuraGradient(pos));
-	cacheSet(cacheKey, rendered);
+	gradientCache.set(cacheKey, rendered);
 	return rendered;
 }
 
@@ -181,12 +133,11 @@ export function renderMacaronGauge(
 	const mode = getColorMode();
 	if (mode === "none") return `${"█".repeat(filled)}${"░".repeat(cells - filled)}`;
 
-	const phase =
-		typeof options.phase === "number" && Number.isFinite(options.phase) ? options.phase : 0;
+	const phase = Number.isFinite(options.phase) ? options.phase! : 0;
 
-	const cacheKey = phase === 0 ? `${cells}\0${filled}` : undefined;
+	const cacheKey = phase === 0 ? `${mode}\0${cells}\0${filled}` : undefined;
 	if (cacheKey !== undefined) {
-		const cached = gaugeCacheGet(cacheKey, mode);
+		const cached = gaugeCache.get(cacheKey);
 		if (cached !== undefined) return cached;
 	}
 
@@ -195,7 +146,7 @@ export function renderMacaronGauge(
 		let lastAnsi = "";
 		for (let i = 0; i < filled; i++) {
 			const base = sampleSakuraGradient(
-				cells <= 1 ? 0 : i / Math.max(1, filled - 1),
+				i / Math.max(1, filled - 1),
 				phase * 0.2,
 			);
 			const wave = 0.5 + 0.5 * Math.sin((i / cells + phase) * Math.PI * 2);
@@ -212,6 +163,6 @@ export function renderMacaronGauge(
 		body += paintFg(GAUGE_TRACK, "░".repeat(cells - filled), mode);
 	}
 
-	if (cacheKey !== undefined) gaugeCacheSet(cacheKey, body);
+	if (cacheKey !== undefined) gaugeCache.set(cacheKey, body);
 	return body;
 }

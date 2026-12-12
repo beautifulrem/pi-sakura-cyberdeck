@@ -1167,9 +1167,7 @@ test("end-to-end release & packaging verification gate (manifest, Pi 1.7.0/0.87.
 		assert.equal(existsSync(join(REPO_ROOT, "extensions/dual-quota")), false);
 		assert.equal(existsSync(join(REPO_ROOT, "extensions/zentui/fixed-editor")), false);
 
-		assert.ok(readFileSync(join(REPO_ROOT, "scripts/dev-setup.mjs"), "utf8").includes('"1.7.0"'));
-		assert.ok(readFileSync(join(REPO_ROOT, "README.md"), "utf8").includes("1.7.0"));
-		assert.ok(readFileSync(join(REPO_ROOT, "README.zh-CN.md"), "utf8").includes("1.7.0"));
+		assert.match(manifest.packageManager, /^npm@\d+\.\d+\.\d+$/);
 		const changelogHeading = /^##\s+\[?(\d+\.\d+\.\d+)\]?/m.exec(
 			readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8"),
 		);

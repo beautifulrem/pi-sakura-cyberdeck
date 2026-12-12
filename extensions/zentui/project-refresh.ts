@@ -1,5 +1,5 @@
-import { FOOTER_FORMAT_ALIASES, type PolishedTuiConfig } from "./config";
-import { collectFormatVariables, parseFooterFormat } from "./footer-format";
+import type { PolishedTuiConfig } from "./config";
+import { canonicalFormatVariables } from "./footer-format";
 import type { ReadGitStatusOptions } from "./git";
 
 export type StopProjectRefreshInterval = () => void;
@@ -139,27 +139,11 @@ export type ProjectProbePlan = {
 	duration: boolean;
 };
 
-function collectCanonicalFormatVars(format: string): Set<string> {
-	const canonicalVars = new Set<string>();
-	for (const raw of collectFormatVariables(parseFooterFormat(format))) {
-		const canonical = Object.hasOwn(FOOTER_FORMAT_ALIASES, raw)
-			? FOOTER_FORMAT_ALIASES[raw]!
-			: raw;
-		canonicalVars.add(canonical);
-	}
-	return canonicalVars;
-}
-
-/**
- * Decide which probes/timers the visible footer actually needs. A non-empty
- * `footerFormat` replaces the segment layout entirely, so only its variables count.
- * The branch name itself comes from Pi's footer data provider (no subprocess).
- */
-export function planProjectProbes(config: PolishedTuiConfig): ProjectProbePlan {
+function visibleProjectSources(config: PolishedTuiConfig) {
 	const format = config.footerFormat;
 	const segments = config.footerSegments;
-	const vars = format ? collectCanonicalFormatVars(format) : undefined;
-	const visible = vars
+	const vars = format ? canonicalFormatVariables(format) : undefined;
+	return vars
 		? {
 				status: vars.has("git_status"),
 				state: vars.has("git_state"),
@@ -182,6 +166,15 @@ export function planProjectProbes(config: PolishedTuiConfig): ProjectProbePlan {
 				clock: segments.time,
 				duration: segments.sessionDuration,
 			};
+}
+
+/**
+ * Decide which probes/timers the visible footer actually needs. A non-empty
+ * `footerFormat` replaces the segment layout entirely, so only its variables count.
+ * The branch name itself comes from Pi's footer data provider (no subprocess).
+ */
+export function planProjectProbes(config: PolishedTuiConfig): ProjectProbePlan {
+	const visible = visibleProjectSources(config);
 	const git: ReadGitStatusOptions = {
 		readStatus: visible.status || visible.commit || visible.tag,
 		readState: visible.state,

@@ -181,13 +181,16 @@ describe("Starship Footer Layout, footerFormat, Pulse & Cache Edges", () => {
 				});
 				await driver.startSession("reload");
 				driver.emitBranchChange(longBranch);
-				for (const w of [1, 2, 5, 10, 15, 25, 35, 140]) {
+				// The full path on macOS can take most of a 140-column frame. Test
+				// clipping at that width and check the branch cap with enough room.
+				const wide = visibleWidth(cjkCwd) + 100;
+				for (const w of [1, 2, 5, 10, 15, 25, 35, 140, wide]) {
 					const lines = driver.renderFooter(w);
 					assertLinesWithinWidth(lines, w, `F7-1 depth=${depth} w=${w}`);
 					assertNoNaNInAnsi(lines, `F7-1 depth=${depth} w=${w}`);
 					assertSgrBalancedOrReset(lines[0]!, `F7-1 depth=${depth} w=${w}`);
 					assert.equal(LONE_SURROGATE_RE.test(lines[0]!), false);
-					if (w === 140) {
+					if (w === wide) {
 						const plain = stripAnsi(lines[0]!);
 						assert.ok(
 							plain.includes("feature/very-long-branch-name…"),

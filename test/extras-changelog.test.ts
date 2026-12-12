@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import * as piTui from "@earendil-works/pi-tui";
 import type { Keybinding, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import sakuraChangelog, { parseChangelog, renderChangelogLines } from "../extensions/changelog/index";
 
@@ -231,4 +232,24 @@ test("viewer handles wheel scrolling with overscroll containment and leaves non-
 	// Non-wheel pointer events return undefined so native text selection keeps working.
 	assert.equal(viewer.handleMouse?.({ ...baseEvent, type: "press", button: "left" }), undefined);
 	assert.equal(viewer.handleMouse?.({ ...baseEvent, type: "click", button: "left" }), undefined);
+});
+
+test("viewer decodes CSI-u and available xterm shortcuts without consuming Ctrl combinations", async () => {
+	const { viewer, doneCalled } = await openViewerWith({ value: 20 });
+	viewer.render(80);
+	viewer.handleInput("\x1b[106u"); // j
+	assert.equal(footerRange(viewer.render(80)).start, 2);
+	viewer.handleInput("\x1b[103:71;2u"); // G
+	const last = footerRange(viewer.render(80));
+	assert.equal(last.end, last.total);
+	if ("decodePrintableKey" in piTui) {
+		viewer.handleInput("\x1b[27;1;103~"); // g
+		assert.equal(footerRange(viewer.render(80)).start, 1);
+		viewer.handleInput("\x1b[27;2;71~"); // G
+		assert.equal(footerRange(viewer.render(80)).end, last.total);
+	}
+	viewer.handleInput("\x1b[113;5u"); // Ctrl+q
+	assert.equal(doneCalled(), 0);
+	viewer.handleInput("\x1b[113u");
+	assert.equal(doneCalled(), 1);
 });

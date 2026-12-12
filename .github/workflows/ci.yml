@@ -15,7 +15,17 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify
+    name: Node ${{ matrix.node }} / Pi ${{ matrix.pi || 'locked' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "24", pi: "0.87.1", smoke: true }
+          - { node: "22.19.0", pi: "1.7.0" }
+          - { node: "24", pi: "1.8.0" }
+          - { node: "24", pi: "1.9.1" }
+          - { node: "24", pi: "" }
+          - { node: "26", pi: "" }
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -24,16 +34,26 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node }}
           package-manager-cache: false
 
       - name: Install dev tooling
-        run: npm run dev:setup
+        env:
+          PI_VERSION: ${{ matrix.pi }}
+        run: |
+          npm run dev:setup
+          git diff --exit-code -- .dev/package.json .dev/package-lock.json
+
+      - name: Check minimum Pi host
+        if: matrix.smoke
+        run: npm run test:host
 
       - name: Check, typecheck, and test
+        if: ${{ !matrix.smoke }}
         run: npm run verify
 
       - name: Run E2E tests
+        if: ${{ !matrix.smoke }}
         run: npm run test:e2e
 
       - name: Check package tarball

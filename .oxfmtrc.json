@@ -1,0 +1,16 @@
+{
+  "printWidth": 110,
+  "overrides": [
+    {
+      "files": ["**/*.ts", "**/*.mjs"],
+      "options": { "useTabs": true }
+    },
+    {
+      "files": [
+        "extensions/{matrix,claude-shimmer,header}/*.ts",
+        "test/{header,matrix,shimmer,theme}.test.ts"
+      ],
+      "options": { "useTabs": false, "printWidth": 120 }
+    }
+  ]
+}

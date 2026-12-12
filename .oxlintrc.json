@@ -1,0 +1,14 @@
+{
+  "overrides": [
+    {
+      "files": [
+        "extensions/zentui/{custom-message,extension-status,footer-format,format,gradient,package-version,selector-border,user-message}.ts",
+        "test/*.test.ts",
+        "e2e/**/*.ts"
+      ],
+      "rules": {
+        "no-control-regex": "off"
+      }
+    }
+  ]
+}

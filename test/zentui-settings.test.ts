@@ -142,7 +142,10 @@ type SettingsModalComponent = {
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
 };
 
-async function openSettingsModal(initialConfig: PolishedTuiConfig = defaultConfig) {
+async function openSettingsModal(
+	initialConfig: PolishedTuiConfig = defaultConfig,
+	statuses = new Map<string, string>(),
+) {
 	let config = initialConfig;
 	let handler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
 	const changes: Array<{ kind: string; value: unknown }> = [];
@@ -176,8 +179,8 @@ async function openSettingsModal(initialConfig: PolishedTuiConfig = defaultConfi
 		setSeparator: () => {},
 		setPathDisplay: () => {},
 		setGitBranch: () => {},
-		getActiveExtensionStatuses: () => new Map(),
-		setExtensionStatusPlacement: () => {},
+		getActiveExtensionStatuses: () => statuses,
+		setExtensionStatusPlacement: (key, value) => { changes.push({ kind: key, value }); },
 		setExtensionStatusColorMode: () => {},
 		setAnimations: () => {},
 		requestRender: () => {},
@@ -748,3 +751,16 @@ test("SettingsModal onChange dispatches all 5 tabs, defers editor close, invalid
 	assert.ok(calls.some((c) => c.startsWith("extColor:my-ext=")));
 });
 
+
+test("extension status keys are sanitized for display but saved under the original key", async () => {
+	const key = "build\x1b[31m\njob\u202e";
+	const { component, changes, notices } = await openSettingsModal(defaultConfig, new Map([[key, "ready"]]));
+	component.handleInput("\x1b[Z"); // Shift+Tab to extension segments
+	const lines = stripVTControlCharacters(component.render(120).join("\n"));
+	assert.match(lines, /build job placement/);
+	assert.match(lines, /build job color/);
+	assert.ok(!lines.includes("\u202e"));
+	component.handleInput(" ");
+	assert.equal(changes[0]?.kind, key);
+	assert.match(notices[0]!, /^Third-party status build job placement:/);
+});

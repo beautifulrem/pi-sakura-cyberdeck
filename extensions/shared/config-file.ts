@@ -73,14 +73,24 @@ function createEloopError(path: string): NodeJS.ErrnoException {
 	return error;
 }
 
+function readLimit(bytes?: number): number {
+	return typeof bytes === "number" && Number.isFinite(bytes) && bytes >= 1
+		? Math.floor(bytes)
+		: DEFAULT_MAX_CONFIG_BYTES;
+}
+
+function oversizedConfig(size: number, maxBytes: number): ReadJsonConfigResult {
+	return {
+		kind: "too-large", size, maxBytes,
+		error: new Error(`config file exceeds ${maxBytes} bytes (${size} bytes)`),
+	};
+}
+
 export function readJsonConfigFile(
 	path: string,
 	options?: ReadJsonConfigOptions,
 ): ReadJsonConfigResult {
-	const maxBytes =
-		typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes >= 1
-			? Math.floor(options.maxBytes)
-			: DEFAULT_MAX_CONFIG_BYTES;
+	const maxBytes = readLimit(options?.maxBytes);
 
 	if (typeof path !== "string" || path.trim().length === 0) {
 		return {
@@ -123,14 +133,7 @@ export function readJsonConfigFile(
 	}
 
 	// 4. Reject oversized files BEFORE reading into memory.
-	if (targetStat.size > maxBytes) {
-		return {
-			kind: "too-large",
-			size: targetStat.size,
-			maxBytes,
-			error: new Error(`config file exceeds ${maxBytes} bytes (${targetStat.size} bytes)`),
-		};
-	}
+	if (targetStat.size > maxBytes) return oversizedConfig(targetStat.size, maxBytes);
 
 	// 5. Read file contents and re-verify byte length in case of concurrent growth.
 	let raw: string;
@@ -141,14 +144,7 @@ export function readJsonConfigFile(
 	}
 
 	const actualBytes = Buffer.byteLength(raw, "utf8");
-	if (actualBytes > maxBytes) {
-		return {
-			kind: "too-large",
-			size: actualBytes,
-			maxBytes,
-			error: new Error(`config file exceeds ${maxBytes} bytes (${actualBytes} bytes)`),
-		};
-	}
+	if (actualBytes > maxBytes) return oversizedConfig(actualBytes, maxBytes);
 
 	// 6. Parse JSON and require a top-level JSON object.
 	let parsed: unknown;
@@ -189,6 +185,21 @@ function isDirectoryLikePath(target: string): boolean {
 		target.endsWith("\\.") ||
 		target.endsWith("\\..")
 	);
+}
+
+function nextLinkPath(current: string): string {
+	const linkTarget = readlinkSync(current);
+	if (isDirectoryLikePath(linkTarget)) {
+		throw new Error(`Refusing to overwrite non-regular file: ${current}`);
+	}
+	if (isAbsolute(linkTarget)) return linkTarget;
+	let baseDir = dirname(current);
+	try {
+		baseDir = realpathSync(baseDir);
+	} catch {
+		// A chained link may point into a directory that is not created yet.
+	}
+	return resolve(baseDir, linkTarget);
 }
 
 function resolveWriteTarget(path: string): ResolvedWriteTarget {
@@ -233,20 +244,15 @@ function resolveWriteTarget(path: string): ResolvedWriteTarget {
 			if (depth === MAX_SYMLINK_DEPTH) {
 				throw createEloopError(path);
 			}
-			const linkTarget = readlinkSync(current);
-			if (isDirectoryLikePath(linkTarget)) {
-				throw new Error(`Refusing to overwrite non-regular file: ${current}`);
-			}
-			let baseDir = dirname(current);
-			try {
-				baseDir = realpathSync(baseDir);
-			} catch {
-				// Parent dir itself may not exist yet on chained hops; lexical dirname is fine.
-			}
-			current = isAbsolute(linkTarget) ? linkTarget : resolve(baseDir, linkTarget);
+			current = nextLinkPath(current);
 		}
 	}
 	throw createEloopError(path);
+}
+
+function writeMode(mode: number | undefined, existing: number | undefined) {
+	if (mode === undefined || !Number.isInteger(mode) || mode < 0 || mode > 0o177777) return existing;
+	return (mode & 0o777) || existing;
 }
 
 export function writeJsonConfigAtomically(
@@ -258,22 +264,12 @@ export function writeJsonConfigAtomically(
 	const targetDir = dirname(targetPath);
 	mkdirSync(targetDir, { recursive: true });
 
-	const effectiveMode =
-		typeof options?.mode === "number" &&
-		Number.isInteger(options.mode) &&
-		options.mode >= 0 &&
-		options.mode <= 0o177777 &&
-		(options.mode & 0o777) > 0
-			? options.mode & 0o777
-			: existingMode;
-	const fsOps = options?.fs;
-	const doOpen = fsOps?.openSync ?? openSync;
-	const doFchmod = fsOps?.fchmodSync ?? fchmodSync;
-	const doWrite = fsOps?.writeSync ?? writeSync;
-	const doFsync = fsOps?.fsyncSync ?? fsyncSync;
-	const doClose = fsOps?.closeSync ?? closeSync;
-	const doRename = fsOps?.renameSync ?? renameSync;
-	const doUnlink = fsOps?.unlinkSync ?? unlinkSync;
+	const effectiveMode = writeMode(options?.mode, existingMode);
+	const {
+		openSync: doOpen = openSync, fchmodSync: doFchmod = fchmodSync,
+		writeSync: doWrite = writeSync, fsyncSync: doFsync = fsyncSync,
+		closeSync: doClose = closeSync, renameSync: doRename = renameSync, unlinkSync: doUnlink = unlinkSync,
+	} = options?.fs ?? {};
 
 	const buffer = Buffer.from(content, "utf8");
 	const tempPath = join(
@@ -313,10 +309,8 @@ export function writeJsonConfigAtomically(
 		if (createdTemp) {
 			try {
 				doUnlink(tempPath);
-			} catch (cleanupError) {
-				if (getErrorCode(cleanupError) !== "ENOENT") {
-					// Best-effort temp cleanup; preserve original write error.
-				}
+			} catch {
+				// Best-effort temp cleanup. Preserve the original write error.
 			}
 		}
 		throw error;

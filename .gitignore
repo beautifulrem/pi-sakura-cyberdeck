@@ -1,4 +1,7 @@
 node_modules/
 *.tgz
 .DS_Store
-.dev/
+.serena/
+.dev/*
+!.dev/package.json
+!.dev/package-lock.json

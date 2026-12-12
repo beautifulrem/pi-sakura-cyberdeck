@@ -717,3 +717,13 @@ test("PolishedEditor accepts a live () => Theme getter and resolves it before re
 	assert.equal(r3.join("\n").includes("\x1b[38;"), false, "no foreground ANSI color on same frame after none flip");
 });
 
+
+test("a third-party editor with a read-only border and unavailable mode still renders", () => {
+	const base = Object.freeze({
+		...fakeBase(["preserved input"]),
+		getMode() { throw new Error("mode plugin not initialized"); },
+	});
+	const lines = renderPlain(base);
+	assert.ok(lines.some((line) => line.includes("preserved input")));
+	assert.ok(!lines.join("").includes("zentui-border"));
+});

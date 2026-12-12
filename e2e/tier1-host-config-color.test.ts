@@ -117,7 +117,7 @@ function parsePackedTarballFiles(output: string): string[] {
 // Feature F1 — Pi 1.7.0 Dev Host, Packaging, Manifest & Theme (6 tests)
 // ---------------------------------------------------------------------------
 
-test("Pi 1.7.0 host exports, dev-setup default, README compatibility, and e2e runner discovery", () => {
+test("Pi host exports, locked development versions, and e2e runner discovery", () => {
 	assert.match(VERSION, /^\d+\.\d+\.\d+$/, `Expected semver VERSION, got ${JSON.stringify(VERSION)}`);
 	assert.ok(compareSemver(VERSION, "1.7.0") >= 0, `Expected Pi host >= 1.7.0, got ${VERSION}`);
 
@@ -146,20 +146,20 @@ test("Pi 1.7.0 host exports, dev-setup default, README compatibility, and e2e ru
 		assert.equal(typeof fn, "function", `Expected Pi host export ${name} to be a function`);
 	}
 
-	const devSetup = readFileSync(resolve(REPO_ROOT, "scripts/dev-setup.mjs"), "utf8");
-	assert.match(devSetup, /PI_VERSION\s*\?\?\s*["']1\.7\.0["']/, "dev-setup.mjs default PI_VERSION must be 1.7.0");
-
-	const readmeEn = readFileSync(resolve(REPO_ROOT, "README.md"), "utf8");
-	const readmeZh = readFileSync(resolve(REPO_ROOT, "README.zh-CN.md"), "utf8");
-	assert.ok(readmeEn.includes("1.7.0"), "README.md must mention Pi 1.7.0 compatibility");
-	assert.ok(readmeZh.includes("1.7.0"), "README.zh-CN.md must mention Pi 1.7.0 compatibility");
+	const dev = JSON.parse(readFileSync(resolve(REPO_ROOT, ".dev/package.json"), "utf8"));
+	const lock = JSON.parse(readFileSync(resolve(REPO_ROOT, ".dev/package-lock.json"), "utf8"));
+	const pinned = dev.dependencies["@earendil-works/pi-coding-agent"];
+	assert.match(pinned, /^\d+\.\d+\.\d+$/);
+	assert.equal(dev.dependencies["@earendil-works/pi-tui"], pinned);
+	for (const [name, version] of Object.entries(dev.dependencies)) {
+		assert.equal(lock.packages[`node_modules/${name}`].version, version, name);
+	}
 
 	const listRes = runE2eRunner(["--list"]);
 	assert.equal(listRes.timedOut, false, "e2e/run.mjs --list must not time out");
 	assert.equal(listRes.status, 0, `e2e/run.mjs --list failed:\n${listRes.stdout}\n${listRes.stderr}`);
 	assert.ok(listRes.stdout.includes("Pi host:"), "list output includes Pi host header");
-	assert.ok(listRes.stdout.includes("v1.7.0"), "list output reports Pi coding-agent v1.7.0");
-	assert.ok(listRes.stdout.includes("pi-tui v1.7.0"), "list output reports pi-tui v1.7.0");
+	assert.ok(listRes.stdout.includes(`(v${VERSION}, pi-tui v${VERSION})`), listRes.stdout);
 	assert.ok(
 		listRes.stdout.includes("e2e/tier1-host-config-color.test.ts"),
 		"list output discovers e2e/tier1-host-config-color.test.ts",

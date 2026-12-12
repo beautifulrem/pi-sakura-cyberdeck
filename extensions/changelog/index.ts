@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import * as piTui from "@earendil-works/pi-tui";
 import {
 	type Component,
 	type Keybinding,
@@ -20,6 +21,7 @@ import {
 	truncateToWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { closesFence, matchFenceOpen } from "../shared/markdown-fences";
 import { isInteractiveTui, normalizeWidth } from "../shared/tui-context";
 
 export interface ChangelogSection {
@@ -33,30 +35,15 @@ export interface ChangelogEntry {
 	sections: ChangelogSection[];
 }
 
+// Pi 1.8 added xterm modifyOtherKeys alongside Kitty CSI-u. A named import
+// would prevent the whole extension loading on older hosts.
+const decodeShortcut = (piTui as { decodePrintableKey?: (raw: string) => string | undefined })
+	.decodePrintableKey ?? piTui.decodeKittyPrintable;
+
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 // ---------------------------------------------------------------------------
 // Parsing (pure)
-
-const FENCE_OPEN = /^\s*(`{3,}|~{3,})/;
-const FENCE_CLOSE = /^\s*(`{3,}|~{3,})[ \t]*$/;
-
-function matchFenceOpen(line: string): string | undefined {
-	const match = FENCE_OPEN.exec(line);
-	if (!match) return undefined;
-	const marker = match[1]!;
-	// CommonMark §4.5: backtick fence info strings cannot contain backticks
-	// (single-line inline spans like ```code``` do not open a fenced block).
-	if (marker[0] === "`" && line.indexOf("`", match.index + match[0].length) !== -1) {
-		return undefined;
-	}
-	return marker;
-}
-
-function closesFence(line: string, fence: string): boolean {
-	const match = FENCE_CLOSE.exec(line);
-	return !!match && match[1]![0] === fence[0] && match[1]!.length >= fence.length;
-}
 
 /** Parses `## [1.2.0] - 2026-09-30` / `## 1.2.0` headings with `###` sections and `-` bullets. */
 export function parseChangelog(markdown: string): ChangelogEntry[] {
@@ -80,7 +67,7 @@ export function parseChangelog(markdown: string): ChangelogEntry[] {
 	for (const raw of markdown.split(/\r?\n/)) {
 		const line = raw.trimEnd();
 		if (fence !== undefined) {
-			if (closesFence(line, fence)) {
+			if (closesFence(line.trimStart(), fence)) {
 				fence = undefined;
 				open = false;
 			}
@@ -88,7 +75,7 @@ export function parseChangelog(markdown: string): ChangelogEntry[] {
 			continue;
 		}
 
-		const fenceOpen = matchFenceOpen(line);
+		const fenceOpen = matchFenceOpen(line.trimStart());
 		if (fenceOpen !== undefined) {
 			fence = fenceOpen;
 			open = false;
@@ -160,6 +147,13 @@ export function renderChangelogLines(entries: ChangelogEntry[], width: number, t
 		const body = wrapTextWithAnsi(text, Math.max(1, safeWidth - hanging.length));
 		body.forEach((part, index) => out.push(`${index === 0 ? indent : hanging}${part}`));
 	};
+	const wrapTextLine = (line: string) => {
+		if (!isBullet(line)) return wrap(stripInlineMarkdown(line.trim()), baseIndent, baseIndent);
+		const nested = /^\s{2,}[-*]\s+/.test(line);
+		const indent = compact ? "" : nested ? "      " : "    ";
+		const hanging = compact ? "" : `${indent}  `;
+		wrap(`${theme.fg("dim", nested ? "◦" : "•")} ${bulletText(line)}`, indent, hanging);
+	};
 	for (const entry of entries) {
 		if (out.length) out.push("");
 		out.push(theme.bold(theme.fg("accent", `✿ ${entry.version}`)) + (entry.date ? theme.fg("dim", `  ${entry.date}`) : ""));
@@ -168,7 +162,7 @@ export function renderChangelogLines(entries: ChangelogEntry[], width: number, t
 			let fence: string | undefined;
 			for (const line of section.lines) {
 				if (fence !== undefined) {
-					if (closesFence(line, fence)) {
+					if (closesFence(line.trimStart(), fence)) {
 						fence = undefined;
 						wrap(theme.fg("dim", line.trim()), baseIndent, baseIndent);
 					} else if (!line.trim()) {
@@ -178,20 +172,13 @@ export function renderChangelogLines(entries: ChangelogEntry[], width: number, t
 					}
 					continue;
 				}
-				const fenceOpen = matchFenceOpen(line);
+				const fenceOpen = matchFenceOpen(line.trimStart());
 				if (fenceOpen !== undefined) {
 					fence = fenceOpen;
 					wrap(theme.fg("dim", line.trim()), baseIndent, baseIndent);
 					continue;
 				}
-				const nested = /^\s{2,}[-*]\s+/.test(line);
-				if (isBullet(line)) {
-					const indent = compact ? "" : nested ? "      " : "    ";
-					const hanging = compact ? "" : `${indent}  `;
-					wrap(`${theme.fg("dim", nested ? "◦" : "•")} ${bulletText(line)}`, indent, hanging);
-				} else {
-					wrap(stripInlineMarkdown(line.trim()), baseIndent, baseIndent);
-				}
+				wrapTextLine(line);
 			}
 		}
 	}
@@ -267,32 +254,34 @@ export class ChangelogViewer implements Component {
 		return fallbackKeys.some((key) => matchesKey(data, key));
 	}
 
-	private isCloseInput(data: string): boolean {
+	private isCloseInput(data: string, printable: string): boolean {
 		return (
 			this.matchesBinding(data, "tui.select.cancel", ["escape", "ctrl+c"]) ||
 			matchesKey(data, "ctrl+c") ||
-			data === "q" ||
+			printable === "q" ||
 			matchesKey(data, "return")
 		);
 	}
 
-	private nextScrollOffset(data: string, max: number): number | undefined {
-		if (this.matchesBinding(data, "tui.select.up", ["up"]) || data === "k") return this.offset - 1;
-		if (this.matchesBinding(data, "tui.select.down", ["down"]) || data === "j") return this.offset + 1;
+	private nextScrollOffset(data: string, printable: string, max: number): number | undefined {
+		if (this.matchesBinding(data, "tui.select.up", ["up"]) || printable === "k") return this.offset - 1;
+		if (this.matchesBinding(data, "tui.select.down", ["down"]) || printable === "j") return this.offset + 1;
 		if (this.matchesBinding(data, "tui.select.pageUp", ["pageUp"])) return this.offset - this.pageSize();
-		if (this.matchesBinding(data, "tui.select.pageDown", ["pageDown"]) || data === " ") return this.offset + this.pageSize();
-		if (matchesKey(data, "home") || data === "g") return 0;
-		if (matchesKey(data, "end") || data === "G") return max;
+		if (this.matchesBinding(data, "tui.select.pageDown", ["pageDown"]) || printable === " ") return this.offset + this.pageSize();
+		if (matchesKey(data, "home") || printable === "g") return 0;
+		if (matchesKey(data, "end") || printable === "G") return max;
 		return undefined;
 	}
 
 	handleInput(data: string): void {
-		if (this.isCloseInput(data)) {
+		// Keep raw sequences intact for the host's configured keybindings.
+		const printable = decodeShortcut(data) ?? data;
+		if (this.isCloseInput(data, printable)) {
 			this.done();
 			return;
 		}
 		const max = this.maxOffset();
-		const target = this.nextScrollOffset(data, max);
+		const target = this.nextScrollOffset(data, printable, max);
 		if (target === undefined) return;
 		const previous = this.offset;
 		this.offset = Math.max(0, Math.min(max, target));

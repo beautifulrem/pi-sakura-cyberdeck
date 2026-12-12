@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { LruCache } from "../shared/lru-cache";
+import { isAbortError } from "./probe-helpers";
 
 const VERSION_TIMEOUT_MS = 2_000;
 /**
@@ -143,22 +145,12 @@ const RUNTIMES: readonly RuntimeDef[] = [
 	},
 ];
 
-const RUNTIME_CACHE_MAX = 16;
-const runtimeInfoCache = new Map<
-	string,
-	{ key: string; runtime: RuntimeInfo | undefined; retryAt?: number }
->();
+const runtimeInfoCache = new LruCache<{ key: string; runtime: RuntimeInfo | undefined; retryAt?: number }>(16);
 
-function isAbortError(error: unknown): boolean {
-	if (!error || typeof error !== "object") return false;
-	const err = error as { name?: unknown; code?: unknown };
-	return err.name === "AbortError" || err.code === "ABORT_ERR";
-}
-
-async function fileMtime(cwd: string, name: string): Promise<number | undefined> {
+async function pinSignature(cwd: string, name: string): Promise<string | undefined> {
 	try {
 		const fileStat = await stat(join(cwd, name));
-		return fileStat.mtimeMs;
+		return `${fileStat.mtimeMs}:${fileStat.ctimeMs}:${fileStat.ino}:${fileStat.size}`;
 	} catch {
 		return undefined;
 	}
@@ -227,17 +219,26 @@ async function runVersion(
 	return { kind: "ok", version: undefined };
 }
 
-function setRuntimeCache(
-	cwd: string,
-	entry: { key: string; runtime: RuntimeInfo | undefined; retryAt?: number },
-): void {
-	runtimeInfoCache.delete(cwd);
-	runtimeInfoCache.set(cwd, entry);
-	while (runtimeInfoCache.size > RUNTIME_CACHE_MAX) {
-		const oldest = runtimeInfoCache.keys().next().value;
-		if (oldest === undefined) break;
-		runtimeInfoCache.delete(oldest);
+async function runtimeKey(cwd: string, names: string[]) {
+	const caseInsensitive = process.platform === "win32";
+	const entries = new Set(caseInsensitive ? names.map((name) => name.toLowerCase()) : names);
+	const hasEntry = (name: string) => entries.has(caseInsensitive ? name.toLowerCase() : name);
+	const def = detectRuntime(hasEntry);
+	const pins = await Promise.all(VERSION_PIN_FILES.filter(hasEntry).map(
+		async (name) => `${name}:${(await pinSignature(cwd, name)) ?? "-"}`,
+	));
+	// A version manager can switch executables without touching project files.
+	return { def, key: `${def?.name ?? "-"}|${pins.join("|")}\0${process.env.PATH ?? ""}` };
+}
+
+function directoryFailure(cwd: string, error: unknown, signal?: AbortSignal): RuntimeReadResult {
+	if (signal?.aborted || isAbortError(error)) return { kind: "aborted" };
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	if (code === "ENOENT" || code === "ENOTDIR") {
+		runtimeInfoCache.delete(cwd);
+		return { kind: "ok", runtime: undefined };
 	}
+	return { kind: "error" };
 }
 
 /**
@@ -256,35 +257,15 @@ export async function readRuntimeInfo(
 	try {
 		names = await readdir(cwd);
 	} catch (error) {
-		if (signal?.aborted || isAbortError(error)) return { kind: "aborted" };
-		const code = (error as NodeJS.ErrnoException | undefined)?.code;
-		if (code === "ENOENT" || code === "ENOTDIR") {
-			runtimeInfoCache.delete(cwd);
-			return { kind: "ok", runtime: undefined };
-		}
-		return { kind: "error" };
+		return directoryFailure(cwd, error, signal);
 	}
 	if (signal?.aborted) return { kind: "aborted" };
 
-	const caseInsensitive = process.platform === "win32";
-	const entrySet = new Set(caseInsensitive ? names.map((name) => name.toLowerCase()) : names);
-	const hasEntry = (name: string) => entrySet.has(caseInsensitive ? name.toLowerCase() : name);
-
-	const def = detectRuntime(hasEntry);
-	const presentPins = VERSION_PIN_FILES.filter(hasEntry);
-	const pinEntries =
-		presentPins.length > 0
-			? await Promise.all(
-					presentPins.map(async (name) => `${name}:${(await fileMtime(cwd, name)) ?? "-"}`),
-				)
-			: [];
+	const { def, key } = await runtimeKey(cwd, names);
 	if (signal?.aborted) return { kind: "aborted" };
 
-	const key = `${def?.name ?? "-"}|${pinEntries.join("|")}`;
 	const cached = runtimeInfoCache.get(cwd);
 	if (cached?.key === key && (cached.retryAt === undefined || Date.now() < cached.retryAt)) {
-		runtimeInfoCache.delete(cwd);
-		runtimeInfoCache.set(cwd, cached);
 		return { kind: "ok", runtime: cached.runtime };
 	}
 
@@ -303,6 +284,6 @@ export async function readRuntimeInfo(
 	// Only a successful read is kept until the project state changes.
 	const retryAt =
 		runtime && runtime.version === undefined ? Date.now() + VERSION_FAILURE_RETRY_MS : undefined;
-	setRuntimeCache(cwd, { key, runtime, retryAt });
+	runtimeInfoCache.set(cwd, { key, runtime, retryAt });
 	return { kind: "ok", runtime };
 }

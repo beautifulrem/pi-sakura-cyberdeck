@@ -4,6 +4,8 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
+**v1.6.0** 已适配 Pi 1.10.0。长回复中的思考摘要解析更快，底栏用量按会话隔离，更新日志支持更多终端快捷键。详见[更新日志](CHANGELOG.md)。
+
 ## 快速开始
 
 ```bash
@@ -42,7 +44,7 @@ pi install npm:pi-sakura-cyberdeck
 
 ## 要求
 
-- Pi **>= 0.87.1**（在 0.87.1、0.99.1、1.5.2、1.7.0 上测试过）
+- Pi **>= 0.87.1**。开发基准为 1.10.0。CI 在 0.87.1 上验证加载，在 1.7.0、1.8.0、1.9.1 和开发基准上运行完整测试。
 - 深色终端背景；推荐真彩色终端
 - 默认图标需要 Nerd Font（没有的话设置 `icons.mode: "ascii"`）
 
@@ -50,7 +52,7 @@ pi install npm:pi-sakura-cyberdeck
 
 ## 只加载部分组件
 
-在 `~/.pi/agent/settings.json` 里把包来源写成对象，可以按需过滤。`source` 保持你设置里原来的写法（比如 Git 来源，或者 `npm:pi-sakura-cyberdeck@1.5.8` 这样锁定版本的写法）；改了它就等于装了另一个包，而不是过滤现有的这个。
+在 `~/.pi/agent/settings.json` 里把包来源写成对象，可以按需过滤。`source` 保持你设置里原来的写法（比如 Git 来源，或者 `npm:pi-sakura-cyberdeck@1.6.0` 这样锁定版本的写法）；改了它就等于装了另一个包，而不是过滤现有的这个。
 
 ```jsonc
 {
@@ -65,6 +67,14 @@ pi install npm:pi-sakura-cyberdeck
 ```
 
 写成 `"extensions": []` 就只保留 `sakura-macaron` 主题。也可以用 `pi config` 交互式开关。
+
+## 本地开发
+
+使用 Node.js **>= 22.19** 和 npm。运行 `npm run dev:setup` 按 `.dev/package-lock.json` 安装开发依赖，
+再运行 `npm run verify`、`npm run test:e2e` 和 `npm run pack:check`。根目录只声明 Pi 提供的
+peer 依赖，避免本地副本干扰宿主。可用 `PI_VERSION=1.7.0 npm run dev:setup` 临时切换版本，
+完成后重新运行 `npm run dev:setup` 即可恢复。只想验证宿主能否加载这些扩展时，
+运行 `npm run test:host` 即可。它还会检查命令注册和会话用量统计。
 
 ## 更多
 

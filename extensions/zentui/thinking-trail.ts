@@ -1,5 +1,6 @@
 import type { MarkdownTransformContext, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { closesFence, matchFenceOpen } from "../shared/markdown-fences";
 import { sanitizeDisplayText } from "./extension-status";
 import { type RGB, fgAnsi, getColorMode } from "../shared/color";
 import { renderSakuraGradient, renderSakuraGradientOpen } from "./gradient";
@@ -130,30 +131,11 @@ export type TaggedSegment =
 
 /** Tag names models use for inline reasoning. */
 const THINKING_TAG = /^[ \t]{0,3}<(thinking|think|thought)>/i;
-const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
-const FENCE_CLOSE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?$/;
 const CLOSING_TAGS: Record<string, RegExp> = {
 	thinking: /<\/thinking\s*>/gi,
 	think: /<\/think\s*>/gi,
 	thought: /<\/thought\s*>/gi,
 };
-
-function matchFenceOpen(line: string): string | undefined {
-	const match = FENCE_OPEN.exec(line);
-	if (!match) return undefined;
-	const marker = match[1]!;
-	// CommonMark §4.5: backtick fence info strings cannot contain backticks
-	// (inline spans like ```code``` on a single line do not open a fenced block).
-	if (marker[0] === "`" && line.indexOf("`", match.index + match[0].length) !== -1) {
-		return undefined;
-	}
-	return marker;
-}
-
-function closesFence(line: string, fence: string): boolean {
-	const match = FENCE_CLOSE.exec(line);
-	return !!match && match[1]![0] === fence[0] && match[1]!.length >= fence.length;
-}
 
 function sliceLineWithoutCr(text: string, start: number, newline: number): string {
 	const rawEnd = newline === -1 ? text.length : newline;
@@ -173,58 +155,35 @@ function findClosingTag(
 	closeRegex: RegExp,
 ): { index: number; length: number } | undefined {
 	closeRegex.lastIndex = bodyStart;
-	let closeMatch = closeRegex.exec(markdown);
-	if (!closeMatch) return undefined;
-	// Same-line closing tag: no newline before it, so no fenced block can open.
-	if (firstNewline === -1 || closeMatch.index <= firstNewline) {
-		return { index: closeMatch.index, length: closeMatch[0].length };
-	}
-	const scanStart = firstNewline + 1;
-	let nextBt = markdown.indexOf("```", scanStart);
-	let nextTilde = markdown.indexOf("~~~", scanStart);
-	if (
-		(nextBt === -1 || nextBt >= closeMatch.index) &&
-		(nextTilde === -1 || nextTilde >= closeMatch.index)
-	) {
-		return { index: closeMatch.index, length: closeMatch[0].length };
+	let match = closeRegex.exec(markdown);
+	if (!match) return undefined;
+	if (firstNewline === -1 || match.index <= firstNewline) {
+		return { index: match.index, length: match[0].length };
 	}
 
-	let scanPos = scanStart;
-	let innerFence: string | undefined;
-	while (scanPos < markdown.length) {
-		const nl = markdown.indexOf("\n", scanPos);
-		const rawEnd = nl === -1 ? markdown.length : nl;
-		const scanLine = sliceLineWithoutCr(markdown, scanPos, nl);
-		if (innerFence !== undefined) {
-			if (closesFence(scanLine, innerFence)) innerFence = undefined;
+	// Examine only the lines up to the next candidate. Searching the entire
+	// remaining transcript for both fence types on every block was quadratic.
+	let pos = firstNewline + 1;
+	let fence: string | undefined;
+	while (pos < markdown.length) {
+		const newline = markdown.indexOf("\n", pos);
+		const line = sliceLineWithoutCr(markdown, pos, newline);
+		if (fence) {
+			if (closesFence(line, fence)) fence = undefined;
 		} else {
-			const innerOpen = matchFenceOpen(scanLine);
-			if (innerOpen !== undefined) {
-				innerFence = innerOpen;
-			} else {
-				if (closeMatch.index < scanPos) {
-					closeRegex.lastIndex = scanPos;
-					closeMatch = closeRegex.exec(markdown);
-					if (!closeMatch) return undefined;
-				}
-				if (closeMatch.index < rawEnd) {
-					return { index: closeMatch.index, length: closeMatch[0].length };
-				}
-				if (nl !== -1) {
-					const nextPos = nl + 1;
-					if (nextBt !== -1 && nextBt < nextPos) nextBt = markdown.indexOf("```", nextPos);
-					if (nextTilde !== -1 && nextTilde < nextPos) nextTilde = markdown.indexOf("~~~", nextPos);
-					if (
-						(nextBt === -1 || nextBt >= closeMatch.index) &&
-						(nextTilde === -1 || nextTilde >= closeMatch.index)
-					) {
-						return { index: closeMatch.index, length: closeMatch[0].length };
-					}
-				}
+			fence = matchFenceOpen(line);
+			if (!fence && match.index < pos) {
+				// The previous match belonged to a code example.
+				closeRegex.lastIndex = pos;
+				match = closeRegex.exec(markdown);
+				if (!match) return undefined;
+			}
+			if (!fence && (newline === -1 || match.index < newline)) {
+				return { index: match.index, length: match[0].length };
 			}
 		}
-		if (nl === -1) break;
-		scanPos = nl + 1;
+		if (newline === -1) break;
+		pos = newline + 1;
 	}
 	return undefined;
 }

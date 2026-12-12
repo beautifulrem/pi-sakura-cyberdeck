@@ -27,47 +27,37 @@ function isTruthyEnvFlag(value: string | undefined): boolean {
 	return lower !== "0" && lower !== "false";
 }
 
+const TRUECOLOR_ENV_KEYS = [
+	"WT_SESSION", "KITTY_WINDOW_ID", "WEZTERM_PANE", "ITERM_SESSION_ID", "GHOSTTY_RESOURCES_DIR",
+	"ALACRITTY_WINDOW_ID", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID",
+];
+
+function hasTrueColorHint(term: string, colorTerm: string | undefined): boolean {
+	return colorTerm === "truecolor" || colorTerm === "24bit" ||
+		term.includes("truecolor") || term.includes("24bit") || term.endsWith("-direct");
+}
+
+function supportsTrueColor(env: NodeJS.ProcessEnv, term: string): boolean {
+	const program = env.TERM_PROGRAM?.toLowerCase() ?? "";
+	const hinted = hasTrueColorHint(term, env.COLORTERM?.toLowerCase());
+	// tmux can advertise TERM=screen. Pi 1.8+ treats a real GNU screen session
+	// differently: COLORTERM often leaks through even when 24-bit SGR doesn't.
+	if (env.TMUX || term.startsWith("tmux")) return hinted;
+	if (term.startsWith("screen")) return term.endsWith("-direct");
+	if (program === "herdr") return hinted;
+	if (hinted || TRUECOLOR_TERM_PROGRAMS.has(program)) return true;
+	if (program === "orca" && env.ORCA_IMAGE_PROTOCOL === "kitty") return true;
+	if (term.includes("ghostty") || term.startsWith("alacritty")) return true;
+	if (env.TERMINAL_EMULATOR?.toLowerCase() === "jetbrains-jediterm") return true;
+	return isTruthyEnvFlag(env.ZED_TERM) || TRUECOLOR_ENV_KEYS.some((key) => Boolean(env[key]));
+}
+
 export function detectColorMode(env: NodeJS.ProcessEnv = process.env): ColorMode {
-	if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") return "none";
 	const term = env.TERM?.toLowerCase() ?? "";
-	if (term === "dumb") return "none";
+	if (env.NO_COLOR || term === "dumb") return "none";
 	if (env.PI_TRUE_COLOR === "1") return "truecolor";
 	if (env.PI_TRUE_COLOR === "0") return "256color";
-
-	const colorTerm = env.COLORTERM?.toLowerCase() ?? "";
-	const hasTrueColorHint =
-		colorTerm === "truecolor" ||
-		colorTerm === "24bit" ||
-		term.includes("truecolor") ||
-		term.includes("24bit") ||
-		term.endsWith("-direct");
-	const termProgram = env.TERM_PROGRAM?.toLowerCase() ?? "";
-
-	// Multiplexers and nested panes can inherit outer-terminal env vars (e.g.
-	// KITTY_WINDOW_ID); match Pi 1.7.0 by requiring an explicit truecolor hint.
-	if (env.TMUX || term.startsWith("tmux") || term.startsWith("screen") || termProgram === "herdr") {
-		return hasTrueColorHint ? "truecolor" : "256color";
-	}
-
-	if (hasTrueColorHint) return "truecolor";
-	if (termProgram === "orca" && env.ORCA_IMAGE_PROTOCOL === "kitty") return "truecolor";
-	if (
-		env.WT_SESSION ||
-		env.KITTY_WINDOW_ID ||
-		env.WEZTERM_PANE ||
-		env.ITERM_SESSION_ID ||
-		env.GHOSTTY_RESOURCES_DIR ||
-		env.ALACRITTY_WINDOW_ID ||
-		env.WARP_SESSION_ID ||
-		env.WARP_TERMINAL_SESSION_UUID ||
-		isTruthyEnvFlag(env.ZED_TERM)
-	) {
-		return "truecolor";
-	}
-	if (term.includes("ghostty") || term.startsWith("alacritty")) return "truecolor";
-	if (termProgram && TRUECOLOR_TERM_PROGRAMS.has(termProgram)) return "truecolor";
-	if (env.TERMINAL_EMULATOR?.toLowerCase() === "jetbrains-jediterm") return "truecolor";
-	return "256color";
+	return supportsTrueColor(env, term) ? "truecolor" : "256color";
 }
 
 let mode: ColorMode = detectColorMode();

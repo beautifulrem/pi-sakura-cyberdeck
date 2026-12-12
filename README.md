@@ -18,7 +18,7 @@ Then pick the theme in `/settings` → **sakura-macaron** and restart Pi once. D
   <sub>Real Pi 1.5.2 session rendered by this pack (scripted demo model; GohuFont uni14 Nerd Font Mono).</sub>
 </p>
 
-**v1.5.8** — full-range Sakura gradient footer context gauge across 0%–100%, plus neutral sky-blue left rails on extension/custom message cards. See [what changed](#158).
+**v1.6.0** supports Pi 1.10.0, speeds up Thought trail parsing and keeps footer usage separate across sessions. See [what changed](#160).
 
 ## What’s inside
 
@@ -100,7 +100,8 @@ Other editor extensions (e.g. `pi-fff`) keep their input and autocomplete inside
 
 ## Requirements
 
-- Pi **>= 0.87.1** (tested on 0.87.1, 0.99.1, 1.5.2 and 1.7.0)
+- Pi **>= 0.87.1**. The development host is 1.10.0. CI checks extension loading on 0.87.1
+  and runs the full suite on 1.7.0, 1.8.0, 1.9.1 and the locked development host.
 - Dark terminal background (the theme does not paint a background)
 - Truecolor recommended; 256-color terminals get the nearest palette colors, `NO_COLOR` disables the pack’s own colors
 - Nerd Font for the default icons (`icons.mode: "ascii"` works without)
@@ -148,9 +149,9 @@ Restart Pi after updating. Pi **>= 1.5.0** shows what changed under **Extension 
 Pi does not push package updates automatically. Users who pinned a version, tag or commit must explicitly select the new version:
 
 ```bash
-pi install npm:pi-sakura-cyberdeck@1.5.8
+pi install npm:pi-sakura-cyberdeck@1.6.0
 # or
-pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.5.8
+pi install git:github.com/beautifulrem/pi-sakura-cyberdeck@v1.6.0
 ```
 
 Notes for 1.2.0:
@@ -176,7 +177,7 @@ Or start with `pi --tui-mode fullscreen`. Pack styling (editor chrome, footer, s
 
 ### Load only some pieces
 
-Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.5.8`); changing it installs a different package rather than filtering the one you have.
+Pi can filter a package's resources. Replace the plain source string in `~/.pi/agent/settings.json` with an object. Keep `source` exactly as it is in your settings (a Git source, or an npm version pin such as `npm:pi-sakura-cyberdeck@1.6.0`); changing it installs a different package rather than filtering the one you have.
 
 ```jsonc
 {
@@ -240,30 +241,40 @@ Avoid stacking with `pi-zentui`, `pi-powerline-footer`, stock `pi-claude-shimmer
 
 Full history: [CHANGELOG.md](CHANGELOG.md) (also available in Pi via `/sakura-changelog`).
 
-### 1.5.8
+### 1.6.0
 
-- Full-range Sakura gradient context gauge: the footer context progress bar keeps its Sakura→sky
-  theme gradient across 0%–100% instead of snapping to solid yellow or solid red at warning/error
-  thresholds (the adjacent percentage label retains threshold tinting).
-- Neutral sky-blue left rail on custom & system cards: extension custom message cards
-  (`[lsp-diagnostics]`, etc.) and `[branch]` / `[compaction]` / `[skill]` cards always paint
-  their left vertical rail in Sakura sky blue (`#9FD3F2`) so neutral plugin output never looks
-  like an error red bar on themes whose `customMessageLabel` maps to magenta/red.
+- Pi 1.10.0 support, improved keyboard shortcuts in the changelog viewer and more reliable colors under GNU screen.
+- Faster parsing of long replies with many thinking blocks, including fenced code examples.
+- Separate usage caches for each session manager and clean shutdown of background work when the footer is replaced.
+- Better compatibility with third-party editors and optional Pi components.
 
 ### Earlier versions
 
-See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.7.
+See [CHANGELOG.md](CHANGELOG.md) for 1.0.0 – 1.5.8.
 
 ## Development
 
 ```bash
-npm run dev:setup     # installs Pi + TypeScript into .dev/ (not shipped, no package deps)
+npm run dev:setup     # npm ci from .dev/package-lock.json (not shipped)
+npm run test:host     # real Pi extension discovery, commands and session usage
 npm run verify        # package check + strict typecheck + unit tests
 npm run test:e2e      # end-to-end suite against the installed Pi host
 PI_HOST_ROOT=/path/to/node_modules/@earendil-works/pi-coding-agent npm test   # test against another Pi
 ```
 
-Node **>= 22.18** is required (the suite runs on native type stripping). When debugging the TUI, Pi's `PI_TUI_WRITE_LOG` captures the raw ANSI stream.
+Develop with Node **>= 22.19** and npm. The root manifest exposes Pi peers only. Keep tooling in
+`.dev/` so local copies of Pi never shadow the host when it loads these extensions. To test a
+different release, run `PI_VERSION=1.7.0 npm run dev:setup` followed by `npm run verify` and
+`npm run test:e2e`. Run `npm run dev:setup` again to restore the locked versions. To update the
+pin, update both packages to the same release and commit the changes to `.dev/package.json`
+and `.dev/package-lock.json`. For example, to reproduce the current pin, run
+`npm install --prefix .dev --save-exact @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-tui@1.10.0`.
+
+The development lock overrides the [affected minimatch releases](https://github.com/isaacs/minimatch/security/advisories/GHSA-3924-r96c-gp9w) pinned by Pi 1.8–1.10. This affects local tests only.
+
+When debugging the TUI, Pi's `PI_TUI_WRITE_LOG` captures the raw ANSI stream.
+The terminal renderers and their tests intentionally match control bytes such as ESC and BEL.
+The Oxlint overrides allow those patterns in the files that handle them.
 
 ## License
 

@@ -1,12 +1,7 @@
-import {
-	DynamicBorder,
-	ModelSelectorComponent,
-	SettingsSelectorComponent,
-	type Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { getColorMode } from "../shared/color";
 import { normalizeWidth, sameLines } from "../shared/tui-context";
-import type { PolishedTuiConfig } from "./config";
+import { componentPrototype, installComponents } from "./host-components";
 import { renderSakuraFrameGradient } from "./gradient";
 import { installPrototypePatch } from "./prototype-patch-registry";
 
@@ -35,109 +30,105 @@ function isHairline(line: unknown): boolean {
 	return plain.length > 0 && /^─+$/.test(plain);
 }
 
-export function patchSelectorBorderStyle(
-	prototype: object,
-	getTheme?: () => Theme | undefined,
-): Cleanup {
+function hasSelectorRows(rendered: unknown): rendered is string[] {
+	return Array.isArray(rendered) && rendered.length >= 2;
+}
+
+function borderPositions(receiver: SelectorLike, border: object) {
+	const children = receiver.children;
+	if (!Array.isArray(children) || children.length < 2) return undefined;
+	const firstIsBorder = Object.prototype.isPrototypeOf.call(border, children[0]);
+	const lastIsBorder = Object.prototype.isPrototypeOf.call(border, children.at(-1));
+	return firstIsBorder || lastIsBorder ? { firstIsBorder, lastIsBorder } : undefined;
+}
+
+function matchesSelector(
+	cached: SelectorBorderCache,
+	width: number,
+	colorMode: string,
+	first: boolean,
+	last: boolean,
+	source: readonly string[],
+) {
+	return (
+		cached.width === width &&
+		cached.colorMode === colorMode &&
+		cached.firstIsBorder === first &&
+		cached.lastIsBorder === last &&
+		sameLines(cached.source, source)
+	);
+}
+
+export function patchSelectorBorderStyle(prototype: object, getTheme?: () => Theme | undefined): Cleanup {
+	const border = componentPrototype("DynamicBorder");
+	if (!border) return () => {};
 	const cache = new WeakMap<object, SelectorBorderCache>();
-	return installPrototypePatch(prototype, "render", "selector-border-render", ({ predecessor, receiver, args }) => {
-		const rawWidth = args[0];
-		if (typeof rawWidth !== "number") return Reflect.apply(predecessor, receiver, args);
-		const width = normalizeWidth(rawWidth);
-		if (width <= 0) {
-			cache.delete(receiver as object);
-			return [];
-		}
-		const rendered = Reflect.apply(
-			predecessor,
-			receiver,
-			width === rawWidth ? args : [width, ...args.slice(1)],
-		);
-		if (!Array.isArray(rendered) || rendered.length < 2) {
-			cache.delete(receiver as object);
-			return rendered;
-		}
-		const children = (receiver as SelectorLike).children;
-		if (!Array.isArray(children) || children.length < 2) {
-			cache.delete(receiver as object);
-			return rendered;
-		}
-		const firstIsBorder = children[0] instanceof DynamicBorder;
-		const lastIsBorder = children[children.length - 1] instanceof DynamicBorder;
-		if (!firstIsBorder && !lastIsBorder) {
-			cache.delete(receiver as object);
-			return rendered;
-		}
-
-		const source = rendered as readonly string[];
-		getTheme?.();
-		const colorMode = getColorMode();
-		const cached = cache.get(receiver as object);
-		if (
-			cached &&
-			cached.width === width &&
-			cached.colorMode === colorMode &&
-			cached.firstIsBorder === firstIsBorder &&
-			cached.lastIsBorder === lastIsBorder &&
-			sameLines(cached.source, source)
-		) {
-			return cached.lines;
-		}
-
-		const last = source.length - 1;
-		const recolorFirst = firstIsBorder && isHairline(source[0]);
-		const recolorLast = lastIsBorder && isHairline(source[last]);
-		if (!recolorFirst && !recolorLast) {
-			cache.delete(receiver as object);
-			return rendered;
-		}
-		const lines = [...source];
-		const gradient = renderSakuraFrameGradient("─".repeat(width));
-		if (recolorFirst) lines[0] = gradient;
-		if (recolorLast) lines[last] = gradient;
-		cache.set(receiver as object, {
-			width,
-			colorMode,
-			firstIsBorder,
-			lastIsBorder,
-			source,
-			lines,
-		});
-		return lines;
-	});
-}
-
-function runCleanupsIsolated(list: readonly Cleanup[]): { hasError: boolean; firstError: unknown } {
-	let firstError: unknown;
-	let hasError = false;
-	for (let i = list.length - 1; i >= 0; i -= 1) {
-		try {
-			list[i]?.();
-		} catch (err) {
-			if (!hasError) {
-				hasError = true;
-				firstError = err;
+	return installPrototypePatch(
+		prototype,
+		"render",
+		"selector-border-render",
+		({ predecessor, receiver, args }) => {
+			const rawWidth = args[0];
+			if (typeof rawWidth !== "number") return Reflect.apply(predecessor, receiver, args);
+			const width = normalizeWidth(rawWidth);
+			if (width <= 0) {
+				cache.delete(receiver as object);
+				return [];
 			}
-		}
-	}
-	return { hasError, firstError };
+			const rendered = Reflect.apply(
+				predecessor,
+				receiver,
+				width === rawWidth ? args : [width, ...args.slice(1)],
+			);
+			if (!hasSelectorRows(rendered)) {
+				cache.delete(receiver as object);
+				return rendered;
+			}
+			const borders = borderPositions(receiver as SelectorLike, border);
+			if (!borders) {
+				cache.delete(receiver as object);
+				return rendered;
+			}
+			const { firstIsBorder, lastIsBorder } = borders;
+			const source = rendered;
+			getTheme?.();
+			const colorMode = getColorMode();
+			const cached = cache.get(receiver as object);
+			if (cached && matchesSelector(cached, width, colorMode, firstIsBorder, lastIsBorder, source)) {
+				return cached.lines;
+			}
+
+			const last = source.length - 1;
+			const recolorFirst = firstIsBorder && isHairline(source[0]);
+			const recolorLast = lastIsBorder && isHairline(source[last]);
+			if (!recolorFirst && !recolorLast) {
+				cache.delete(receiver as object);
+				return rendered;
+			}
+			const lines = [...source];
+			const gradient = renderSakuraFrameGradient("─".repeat(width));
+			if (recolorFirst) lines[0] = gradient;
+			if (recolorLast) lines[last] = gradient;
+			cache.set(receiver as object, {
+				width,
+				colorMode,
+				firstIsBorder,
+				lastIsBorder,
+				source,
+				lines,
+			});
+			return lines;
+		},
+	);
 }
 
-export function installSelectorBorderStyle(
-	getTheme?: () => Theme | undefined,
-	_getConfig?: () => PolishedTuiConfig,
-): Cleanup {
-	const cleanups: Cleanup[] = [];
-	try {
-		for (const prototype of [ModelSelectorComponent.prototype, SettingsSelectorComponent.prototype]) {
-			cleanups.push(patchSelectorBorderStyle(prototype, getTheme));
-		}
-	} catch (error) {
-		runCleanupsIsolated(cleanups);
-		throw error;
-	}
-	return () => {
-		const { hasError, firstError } = runCleanupsIsolated(cleanups);
-		if (hasError) throw firstError;
-	};
+export function installSelectorBorderStyle(getTheme?: () => Theme | undefined): Cleanup {
+	return installComponents(
+		["ModelSelectorComponent", "SettingsSelectorComponent"].map((name) => () => {
+			const prototype = componentPrototype(name);
+			if (!prototype) throw new TypeError(`Missing Pi selector ${name}`);
+			return patchSelectorBorderStyle(prototype, getTheme);
+		}),
+		"paired",
+	);
 }

@@ -3,6 +3,38 @@
 All notable changes to pi-sakura-cyberdeck. Pi >= 1.5.0 shows new package entries
 once after updating; run `/sakura-changelog` on any supported Pi to read this file.
 
+## [1.6.0] - 2026-12-13
+
+### Highlights
+
+- **Pi 1.10.0 support.** The pack keeps its Pi 0.87.1 minimum and uses the host's
+  keyboard decoder where available. In `/sakura-changelog`, shortcuts such as `j`, `k`,
+  `G` and `q` now work with Kitty CSI-u and, on Pi 1.8+, xterm modifyOtherKeys.
+- **Faster Thought trail parsing.** Long answers with many tagged thinking blocks no
+  longer trigger repeated searches through the rest of the transcript. Closing tags
+  inside fenced code examples still appear as text.
+
+### Fixed
+
+- Isolated token totals, costs and context usage across session managers, even when
+  session and leaf IDs coincide. Disposed sessions no longer show another session's cost.
+- Stopped pending project scans and timers when another extension replaces the footer.
+  Failed trust checks now clear project data and prevent Git and runtime probes.
+- Kept the editor usable when a third-party editor exposes a read-only border color
+  or cannot report its mode. Incompatible optional Pi components no longer block startup.
+- Matched Pi's GNU screen color detection when `COLORTERM` is inherited. Explicit
+  truecolor overrides and tmux hints still work.
+- Preserved unknown Matrix settings on save, guarded malformed numeric values and
+  prevented oversized project refresh intervals from turning into rapid polling.
+
+### Development
+
+- Shared the editor layout, card rendering and bounded cache implementations. Added
+  checks for unused TypeScript declarations and complexity across all extension functions.
+- Locked development tools under `.dev/` with npm. Added `npm run test:host`, isolated
+  test terminal settings and Pi profiles, and covered long temporary paths in the footer tests.
+- Added a multi-version CI matrix and an end-to-end test step before npm publication.
+
 ## [1.5.8] - 2026-12-06
 
 ### Highlights

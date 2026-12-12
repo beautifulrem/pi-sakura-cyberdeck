@@ -94,18 +94,17 @@ function extractMarkerJson<T>(stdout: string, marker: string): T {
 	return JSON.parse(raw) as T;
 }
 
-describe("Pi 1.7.0 Dev Host, Packaging, Manifest & Theme Edges", () => {
-	test("dev-setup defaults to Pi 1.7.0, docs/manifest stay in sync, and Pi 1.7.0 strict exports reject deep internal subpaths", () => {
-		const devSetupSrc = readFileSync(join(REPO_ROOT, "scripts/dev-setup.mjs"), "utf8");
+describe("Pi Dev Host, Packaging, Manifest & Theme Edges", () => {
+	test("docs cover the pinned Pi version and strict exports reject internal subpaths", () => {
+		const dev = JSON.parse(readFileSync(join(REPO_ROOT, ".dev/package.json"), "utf8"));
+		const pinned = dev.dependencies["@earendil-works/pi-coding-agent"];
 		const readmeEn = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
 		const readmeZh = readFileSync(join(REPO_ROOT, "README.zh-CN.md"), "utf8");
 		const manifest = loadPackManifest();
 
-		assert.match(devSetupSrc, /PI_VERSION\s*\?\?\s*["']1\.7\.0["']/);
-		assert.equal(/PI_VERSION\s*\?\?\s*["']1\.5\.2["']/.test(devSetupSrc), false);
 		assert.ok(compareSemver(VERSION, "1.7.0") >= 0, `Expected Pi host VERSION >= 1.7.0, got ${VERSION}`);
-		assert.ok(readmeEn.includes("1.7.0"), "README.md must document Pi 1.7.0");
-		assert.ok(readmeZh.includes("1.7.0"), "README.zh-CN.md must document Pi 1.7.0");
+		assert.ok(readmeEn.includes(pinned), `README must document Pi ${pinned}`);
+		assert.ok(readmeZh.includes(pinned), `README must document Pi ${pinned}`);
 
 		assert.deepStrictEqual(Object.keys(manifest.dependencies ?? {}), []);
 		assert.equal(manifest.devDependencies, undefined);
@@ -1469,13 +1468,14 @@ describe("Color Modes, TUI Gating & Acyclic Extension Graph Edges", () => {
 		assert256ColorOnly(outA1.header, "F5-3 TMUX blocks outer vars");
 		assertNoNaNInAnsi(outA1.header, "F5-3 TMUX");
 
-		// Case A2: TERM=screen-256color alone (with TMUX unset) also blocks outer terminal vars when COLORTERM unset
+		// GNU screen blocks inherited truecolor hints, unlike tmux with the same TERM.
 		const resA2 = runNodeWithHost(probeScript, {
 			timeoutMs: 45_000,
 			env: {
 				...CLEAR_TERMINAL_ENV,
 				TMUX: undefined,
 				TERM: "screen-256color",
+				COLORTERM: "truecolor",
 				KITTY_WINDOW_ID: "1",
 				GHOSTTY_RESOURCES_DIR: "/opt/ghostty",
 				TERM_PROGRAM: "WezTerm",

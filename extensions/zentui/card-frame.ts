@@ -90,6 +90,10 @@ export function frameBottom(width: number): string {
 	return `╰${"─".repeat(safeWidth - 2)}╯`;
 }
 
+function followsPress(type: unknown): boolean {
+	return type === "drag" || type === "release" || type === "move";
+}
+
 /**
  * Map a mouse event on a framed card back to Pi's own layout (inner width, rows without the
  * frame). Returns undefined for frame/rail cells unless an active press capture is in effect.
@@ -99,7 +103,7 @@ export function mapCardMouseEvent<T extends MouseEventLike>(
 	card: CardGeometry | undefined,
 	capture?: CardMouseCapture,
 ): T | undefined {
-	if (capture && (event.type === "drag" || event.type === "release" || event.type === "move")) {
+	if (capture && followsPress(event.type)) {
 		return {
 			...event,
 			x: event.x - capture.x,
@@ -110,7 +114,7 @@ export function mapCardMouseEvent<T extends MouseEventLike>(
 	}
 	if (!card) return undefined;
 	const { prefix, inner } = card;
-	const bodyEnd = prefix + 1 + (inner.length - prefix); // exclusive row index of the body
+	const bodyEnd = inner.length + 1; // exclusive row index of the body
 	let y: number;
 	if (event.y < prefix) y = event.y;
 	else if (event.y > prefix && event.y < bodyEnd) y = event.y - 1;
@@ -135,41 +139,26 @@ export function patchCardMouse(
 		const event = args[0] as MouseEventLike | undefined;
 		const card = cards.get(receiverObj);
 		const capture = captures.get(receiverObj);
-		const isCapturedEvent =
-			capture !== undefined &&
-			(event?.type === "drag" || event?.type === "release" || event?.type === "move");
+		// Keep the old transform for dispatching the release itself, then forget it
+		// even if the event was outside the card or the wrapped handler throws.
+		if (event?.type === "release" || event?.type === "press") captures.delete(receiverObj);
 		if (!event || typeof event.x !== "number" || typeof event.y !== "number") {
-			if (event?.type === "release") captures.delete(receiverObj);
 			return Reflect.apply(predecessor, receiver, args);
 		}
-		if (!isCapturedEvent && (!card || event.width !== card.width)) {
-			if (event.type === "release") captures.delete(receiverObj);
-			return Reflect.apply(predecessor, receiver, args);
-		}
+		const captured = capture && followsPress(event.type);
+		if (!captured && (!card || event.width !== card.width)) return Reflect.apply(predecessor, receiver, args);
 		const mapped = mapCardMouseEvent(event, card, capture);
-		if (!mapped) {
-			if (event.type === "release") captures.delete(receiverObj);
-			return undefined;
+		if (!mapped) return undefined;
+
+		const result = Reflect.apply(predecessor, receiver, [mapped, ...args.slice(1)]) as
+			| { capture?: unknown }
+			| undefined;
+		if (event.type !== "release" && result?.capture) {
+			captures.set(receiverObj, {
+				x: event.x - mapped.x, y: event.y - mapped.y,
+				width: mapped.width, height: mapped.height,
+			});
 		}
-		try {
-			const result = Reflect.apply(predecessor, receiver, [mapped, ...args.slice(1)]) as
-				| { capture?: unknown }
-				| undefined;
-			if (event.type === "release") {
-				captures.delete(receiverObj);
-			} else if (result && typeof result === "object" && result.capture) {
-				captures.set(receiverObj, {
-					x: event.x - mapped.x,
-					y: event.y - mapped.y,
-					width: mapped.width,
-					height: mapped.height,
-				});
-			} else if (event.type === "press") {
-				captures.delete(receiverObj);
-			}
-			return result;
-		} finally {
-			if (event.type === "release") captures.delete(receiverObj);
-		}
+		return result;
 	});
 }

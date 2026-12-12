@@ -27,12 +27,15 @@ test("detectColorMode handles TERM=dumb, empty NO_COLOR, PI_TRUE_COLOR, multiple
 	assert.equal(detectColorMode({ PI_TRUE_COLOR: "1", TERM: "xterm-256color" }), "truecolor");
 	assert.equal(detectColorMode({ PI_TRUE_COLOR: "0", COLORTERM: "truecolor", KITTY_WINDOW_ID: "1" }), "256color");
 
-	// Multiplexer & nested pane precedence (Pi 1.7.0)
+	// Multiplexer & nested pane precedence (Pi 1.8+)
 	assert.equal(detectColorMode({ TMUX: "/tmp/tmux,1,0", KITTY_WINDOW_ID: "1", TERM: "tmux-256color" }), "256color");
 	assert.equal(detectColorMode({ TMUX: "/tmp/tmux,1,0", COLORTERM: "truecolor", TERM: "tmux-256color" }), "truecolor");
 	assert.equal(detectColorMode({ TMUX: "/tmp/tmux,1,0", TERM: "tmux-direct" }), "truecolor");
 	assert.equal(detectColorMode({ TERM: "screen-256color", WEZTERM_PANE: "1" }), "256color");
-	assert.equal(detectColorMode({ TERM: "screen-256color", COLORTERM: "24bit" }), "truecolor");
+	assert.equal(detectColorMode({ TERM: "screen-256color", COLORTERM: "24bit" }), "256color");
+	assert.equal(detectColorMode({ TERM: "screen-direct" }), "truecolor");
+	assert.equal(detectColorMode({ TERM: "screen-256color", PI_TRUE_COLOR: "1" }), "truecolor");
+	assert.equal(detectColorMode({ TERM: "screen-256color", TMUX: "yes", COLORTERM: "24bit" }), "truecolor");
 	assert.equal(detectColorMode({ TERM_PROGRAM: "herdr", KITTY_WINDOW_ID: "1" }), "256color");
 	assert.equal(detectColorMode({ TERM_PROGRAM: "herdr", COLORTERM: "truecolor" }), "truecolor");
 

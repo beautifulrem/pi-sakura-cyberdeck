@@ -1,3 +1,4 @@
+import { LruCache } from "../shared/lru-cache";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { fgAnsi, bgAnsi, getColorMode, hexToRgb, paintFg } from "../shared/color";
 
@@ -205,8 +206,7 @@ type CompiledStyle =
 const EMPTY_MODIFIERS: readonly ThemeModifier[] = Object.freeze([]);
 const PASSTHROUGH_STYLE: CompiledStyle = Object.freeze({ kind: "passthrough" });
 
-const STYLE_CACHE_LIMIT = 128;
-const styleCache = new Map<string, CompiledStyle>();
+const styleCache = new LruCache<CompiledStyle>(128);
 let styleCacheMode = getColorMode();
 
 /** Test helper: current number of cached compiled style specs. */
@@ -319,16 +319,8 @@ function getCompiledStyle(source: ColorSource, style: ColorSpec): CompiledStyle 
 	}
 	const key = `${source}\0${style}`;
 	const cached = styleCache.get(key);
-	if (cached !== undefined) {
-		styleCache.delete(key);
-		styleCache.set(key, cached);
-		return cached;
-	}
+	if (cached !== undefined) return cached;
 	const compiled = compileStyle(source, style);
-	if (styleCache.size >= STYLE_CACHE_LIMIT) {
-		const oldest = styleCache.keys().next().value;
-		if (oldest !== undefined) styleCache.delete(oldest);
-	}
 	styleCache.set(key, compiled);
 	return compiled;
 }

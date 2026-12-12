@@ -112,13 +112,12 @@ export function installPrototypePatch(
 	behavior: PatchBehavior,
 ): () => void {
 	const target = targetValue as PatchTarget;
-	const registry = registryFor(target);
-	let record = registry.get(adapter);
+	let registry = ownRegistry(target);
+	let record = registry?.get(adapter);
 
 	if (!isReusable(record, method)) {
 		const current = target[method];
 		if (typeof current !== "function") {
-			if (registry.size === 0) delete target[ZENTUI_PROTOTYPE_PATCH_REGISTRY];
 			throw new TypeError(`Cannot patch ${method}: predecessor is not a function`);
 		}
 		const hadOwn = Object.prototype.hasOwnProperty.call(target, method);
@@ -129,8 +128,15 @@ export function installPrototypePatch(
 			wrapper: () => undefined,
 		};
 		next.wrapper = createWrapper(target, next);
+		registry ??= registryFor(target);
+		try {
+			target[method] = next.wrapper;
+		} catch (error) {
+			// A read-only method must not leave a phantom registration for the next session.
+			if (!registry.size) delete target[ZENTUI_PROTOTYPE_PATCH_REGISTRY];
+			throw error;
+		}
 		registry.set(adapter, next);
-		target[method] = next.wrapper;
 		record = next;
 	}
 
@@ -143,6 +149,6 @@ export function installPrototypePatch(
 		cleaned = true;
 		if (active.registration?.token !== token) return;
 		active.registration = undefined;
-		if (registry.get(adapter) === active) restore(target, registry, adapter, active);
+		if (registry?.get(adapter) === active) restore(target, registry, adapter, active);
 	};
 }

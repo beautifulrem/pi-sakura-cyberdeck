@@ -11,6 +11,8 @@
 
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { LruCache } from "../shared/lru-cache";
+import { createAbortError, isAbortError } from "./probe-helpers";
 
 export type PackageVersionResult = {
 	/** Runtime-style ecosystem key (`nodejs`, `rust`, `python`, `php`). */
@@ -140,35 +142,28 @@ const MANIFESTS: readonly {
 
 type ManifestCacheEntry = {
 	mtimeMs: number;
+	ctimeMs: number;
 	size: number;
 	ino: number;
 	version: string | undefined;
 };
 
-const MANIFEST_CACHE_MAX = 64;
-const manifestCache = new Map<string, ManifestCacheEntry>();
+const manifestCache = new LruCache<ManifestCacheEntry>(64);
 
-function isAbortError(error: unknown): boolean {
-	if (!error || typeof error !== "object") return false;
-	const err = error as { name?: unknown; code?: unknown };
-	return err.name === "AbortError" || err.code === "ABORT_ERR";
+function matchesManifest(entry: ManifestCacheEntry | undefined, file: Awaited<ReturnType<typeof stat>>): entry is ManifestCacheEntry {
+	return entry !== undefined &&
+		entry.mtimeMs === file.mtimeMs && entry.ctimeMs === file.ctimeMs &&
+		entry.size === file.size && entry.ino === file.ino;
 }
 
-function createAbortError(signal?: AbortSignal): Error {
-	if (signal?.reason instanceof Error) return signal.reason;
-	const error = new Error("The operation was aborted");
-	error.name = "AbortError";
-	(error as Error & { code?: string }).code = "ABORT_ERR";
-	return error;
-}
-
-function setManifestCache(key: string, entry: ManifestCacheEntry): void {
-	manifestCache.delete(key);
-	manifestCache.set(key, entry);
-	while (manifestCache.size > MANIFEST_CACHE_MAX) {
-		const oldest = manifestCache.keys().next().value;
-		if (oldest === undefined) break;
-		manifestCache.delete(oldest);
+async function readManifest(path: string, signal?: AbortSignal): Promise<string | undefined> {
+	try {
+		const raw = await readFile(path, { encoding: "utf8", signal });
+		if (signal?.aborted) throw createAbortError(signal);
+		return Buffer.byteLength(raw, "utf8") <= MAX_MANIFEST_BYTES ? raw : undefined;
+	} catch (error) {
+		if (signal?.aborted || isAbortError(error)) throw error;
+		return undefined;
 	}
 }
 
@@ -198,30 +193,16 @@ export async function readPackageVersion(
 		}
 
 		const cached = manifestCache.get(cacheKey);
-		if (
-			cached &&
-			cached.mtimeMs === fileStat.mtimeMs &&
-			cached.size === fileStat.size &&
-			cached.ino === fileStat.ino
-		) {
-			manifestCache.delete(cacheKey);
-			manifestCache.set(cacheKey, cached);
+		if (matchesManifest(cached, fileStat)) {
 			if (cached.version) return { ecosystem: manifest.ecosystem, version: cached.version };
 			continue;
 		}
 
-		let raw: string;
-		try {
-			raw = await readFile(path, { encoding: "utf8", signal });
-		} catch (error) {
-			if (signal?.aborted || isAbortError(error)) throw error;
-			continue;
-		}
-		if (signal?.aborted) throw createAbortError(signal);
-		if (Buffer.byteLength(raw, "utf8") > MAX_MANIFEST_BYTES) continue;
-
+		const raw = await readManifest(path, signal);
+		if (raw === undefined) continue;
 		const version = manifest.parse(raw);
-		setManifestCache(cacheKey, {
+		manifestCache.set(cacheKey, {
+			ctimeMs: fileStat.ctimeMs,
 			mtimeMs: fileStat.mtimeMs,
 			size: fileStat.size,
 			ino: fileStat.ino,

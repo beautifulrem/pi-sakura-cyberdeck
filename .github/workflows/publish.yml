@@ -39,6 +39,9 @@ jobs:
       - name: Check, typecheck, and test
         run: npm run verify
 
+      - name: Run E2E tests
+        run: npm run test:e2e
+
       - name: Check package tarball
         run: npm run pack:check
 
@@ -66,10 +69,10 @@ jobs:
             const [maj, min, pat] = process.argv[1].split(".").map(Number);
             const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
             if (!ok) {
-              console.error(`npm ${process.argv[1]} is below required 11.5.1 for Trusted Publishing`);
+              console.error("npm %s is below required 11.5.1 for Trusted Publishing", process.argv[1]);
               process.exit(1);
             }
-            console.log(`Using npm ${process.argv[1]} (OIDC Trusted Publishing supported)`);
+            console.log("Using npm %s (OIDC Trusted Publishing supported)", process.argv[1]);
           ' "$(npm --version)"
 
       - name: Verify release tag matches package.json

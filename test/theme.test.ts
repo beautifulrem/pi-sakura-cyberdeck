@@ -112,7 +112,7 @@ test("theme defines the optional scrollbar/search colors and no unused vars", ()
 });
 
 function luminance(hex: string): number {
-  const full = hex.length === 4 ? `#${[...hex.slice(1)].map((c) => c + c).join("")}` : hex;
+  const full = hex.length === 4 ? `#${Array.from(hex.slice(1), (c) => c + c).join("")}` : hex;
   const n = Number.parseInt(full.slice(1), 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
     .map((v) => v / 255)

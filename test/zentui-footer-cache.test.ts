@@ -475,3 +475,39 @@ test("footer extStatusCache invalidates immediately when colorMode switches betw
 	assert.ok(restored[0]!.includes("\x1b[32mLIVE\x1b[0m"), restored[0]);
 });
 
+
+test("a disposed footer ignores late branch and animation callbacks even if unsubscribe throws", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	let onChange!: () => void;
+	let sync!: () => void;
+	let footer!: MountedFooter;
+	let disposed = 0;
+	let renders = 0;
+	const ctx = {
+		ui: {
+			setFooter(factory: (...args: unknown[]) => MountedFooter) {
+				footer = factory({ requestRender: () => renders++ }, {}, {
+					onBranchChange(fn: () => void) {
+						onChange = fn;
+						return () => { throw new Error("host disposed"); };
+					},
+				});
+			},
+		},
+	};
+	const config = mergeConfig({ footerFormat: "$cwd", animations: { footerPulse: true } });
+	installFooter(ctx as never, createInitialState(emptyGitStatus()), () => config, {
+		setRequestRender() {},
+		scheduleProjectRefresh() { assert.fail("late probe"); },
+		isAgentWorking: () => true,
+		setAnimationSync(fn) { if (fn) sync = fn; },
+		onDisposed() { disposed++; },
+	});
+	footer.dispose();
+	footer.dispose();
+	onChange();
+	sync();
+	t.mock.timers.tick(1000);
+	assert.equal(disposed, 1);
+	assert.equal(renders, 0);
+});

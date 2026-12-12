@@ -17,6 +17,16 @@ import { resolveOsIcon, resolvePackageIcon, resolveRuntimeSymbol } from "./icons
 import type { PackageVersionResult } from "./package-version";
 import type { RuntimeInfo } from "./runtime";
 import { renderStyleForSource } from "./style";
+import type { UsageTotals } from "./session-usage";
+
+export {
+	computeUsageTotals,
+	getCachedContextUsage,
+	getUsageTotals,
+	invalidateSessionCaches,
+	type UsageSessionEntry,
+	type UsageTotals,
+} from "./session-usage";
 
 /**
  * Starship `git_commit` style — render a short hash, optionally with an
@@ -71,44 +81,7 @@ export function formatGitMetricsSegment(
 	return parts.join(" ");
 }
 
-export type UsageTotals = {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	latestCacheHitRate?: number;
-	cost: number;
-};
-
 export type ContextColorTier = "normal" | "warning" | "error";
-
-/** Structural usage shape shared by Pi 0.87 → 0.99 (every field guarded). */
-type UsageLike = {
-	input?: unknown;
-	output?: unknown;
-	cacheRead?: unknown;
-	cacheWrite?: unknown;
-	cost?: { total?: unknown };
-};
-
-/** Structural session entry (assistant/toolResult messages, `usage`, compaction, branch_summary). */
-export type UsageSessionEntry = {
-	type?: string;
-	usage?: UsageLike;
-	message?: { role?: string; usage?: UsageLike };
-};
-
-type SessionManagerLike = {
-	getEntries(): readonly UsageSessionEntry[];
-	getLeafId?(): string | null;
-	getSessionId?(): string;
-	/** Pi ≥ 0.99: O(1) entry count without copying the entry list. */
-	getEntryCount?(): number;
-};
-
-function num(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
 
 export function formatCount(value: number): string {
 	if (value < 1000) return value.toString();
@@ -133,124 +106,7 @@ export function formatProviderLabel(provider: string | undefined): string {
 		"openai-codex": "OpenAI",
 	};
 
-	return (
-		known[provider] ?? provider.replace(/[-_]/g, " ").replace(/\b\w/g, (char) => char.toUpperCase())
-	);
-}
-
-function calculateCacheHitRate(
-	input: number,
-	cacheRead: number,
-	cacheWrite: number,
-): number | undefined {
-	const promptTokens = input + cacheRead + cacheWrite;
-	return promptTokens > 0 ? (cacheRead / promptTokens) * 100 : undefined;
-}
-
-function addUsage(totals: { -readonly [K in keyof UsageTotals]: UsageTotals[K] }, usage: UsageLike) {
-	totals.input += num(usage.input);
-	totals.output += num(usage.output);
-	totals.cacheRead += num(usage.cacheRead);
-	totals.cacheWrite += num(usage.cacheWrite);
-	totals.cost += num(usage.cost?.total);
-}
-
-/**
- * Session-wide usage totals, mirroring Pi's own footer (0.99.1 `FooterComponent`):
- * `usage` entries, assistant messages, tool results that carry usage, and
- * compaction / branch-summary usage. Cache-hit rate follows the latest assistant turn.
- */
-export function computeUsageTotals(entries: readonly UsageSessionEntry[]): UsageTotals {
-	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } as {
-		-readonly [K in keyof UsageTotals]: UsageTotals[K];
-	};
-	for (const entry of entries) {
-		if (entry.type === "usage") {
-			if (entry.usage) addUsage(totals, entry.usage);
-		} else if (entry.type === "message") {
-			const message = entry.message;
-			if (!message?.usage) continue;
-			if (message.role === "assistant") {
-				addUsage(totals, message.usage);
-				const usage = message.usage;
-				totals.latestCacheHitRate = calculateCacheHitRate(
-					num(usage.input),
-					num(usage.cacheRead),
-					num(usage.cacheWrite),
-				);
-			} else if (message.role === "toolResult") {
-				addUsage(totals, message.usage);
-			}
-		} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-			addUsage(totals, entry.usage);
-		}
-	}
-	return Object.freeze(totals);
-}
-
-/**
- * O(1) identity of the session state: entries are append-only and every append
- * moves the leaf (same invariant Pi's footer relies on). `undefined` = not cacheable.
- */
-function sessionStateKey(sessionManager: SessionManagerLike): string | undefined {
-	if (typeof sessionManager.getLeafId !== "function") return undefined;
-	const count =
-		typeof sessionManager.getEntryCount === "function" ? sessionManager.getEntryCount() : "";
-	return `${sessionManager.getSessionId?.() ?? ""}\0${sessionManager.getLeafId() ?? ""}\0${count}`;
-}
-
-let usageTotalsCache: { key: string; totals: UsageTotals } | undefined;
-let contextUsageCache: { key: string; usage: ReturnType<ExtensionContext["getContextUsage"]> } | undefined;
-
-/** Drop cached usage/context results (call on events that may rewrite history). */
-export function invalidateSessionCaches(): void {
-	usageTotalsCache = undefined;
-	contextUsageCache = undefined;
-}
-
-const EMPTY_TOTALS: UsageTotals = Object.freeze({
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	cost: 0,
-});
-
-export function getUsageTotals(ctx: Pick<ExtensionContext, "sessionManager">): UsageTotals {
-	try {
-		const sessionManager = ctx.sessionManager as unknown as SessionManagerLike;
-		const key = sessionStateKey(sessionManager);
-		if (key !== undefined && usageTotalsCache?.key === key) return usageTotalsCache.totals;
-		const totals = computeUsageTotals(sessionManager.getEntries());
-		usageTotalsCache = key === undefined ? undefined : { key, totals };
-		return totals;
-	} catch {
-		// Stale context after a session switch: render zeros rather than crash the footer.
-		return usageTotalsCache?.totals ?? EMPTY_TOTALS;
-	}
-}
-
-/**
- * `ctx.getContextUsage()` scans the session (O(n)); the footer renders on every
- * TUI frame, so memoize on session state + model like Pi's own footer does.
- */
-export function getCachedContextUsage(
-	ctx: Pick<ExtensionContext, "sessionManager" | "model" | "getContextUsage">,
-): ReturnType<ExtensionContext["getContextUsage"]> {
-	try {
-		const stateKey = sessionStateKey(ctx.sessionManager as unknown as SessionManagerLike);
-		const model = ctx.model;
-		const key =
-			stateKey === undefined
-				? undefined
-				: `${stateKey}\0${model?.provider ?? ""}/${model?.id ?? ""}/${model?.contextWindow ?? ""}`;
-		if (key !== undefined && contextUsageCache?.key === key) return contextUsageCache.usage;
-		const usage = ctx.getContextUsage();
-		contextUsageCache = key === undefined ? undefined : { key, usage };
-		return usage;
-	} catch {
-		return undefined;
-	}
+	return known[provider] ?? provider.replace(/[-_]/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
 export function buildTokenLabel(totals: UsageTotals, cacheHitIcon = "󰆼"): string {
@@ -290,9 +146,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseNonNegativeSafeInt(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-		? value
-		: undefined;
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function readModelOverrideReserve(
@@ -371,9 +225,7 @@ export function resolveContextPercent(options: {
 	}
 	if (effectiveWindow !== rawWindow && hasValidWindow) {
 		const tokens = contextUsage?.tokens;
-		return tokens !== null && tokens !== undefined
-			? (tokens / effectiveWindow) * 100
-			: contextUsage?.percent;
+		return tokens !== null && tokens !== undefined ? (tokens / effectiveWindow) * 100 : contextUsage?.percent;
 	}
 	return contextUsage?.percent;
 }
@@ -426,14 +278,7 @@ export function buildContextDisplayLabel(options: {
 	/** Context threshold tier (passed through to gauge options). */
 	tier?: GaugeTier;
 }): string {
-	const {
-		percent,
-		contextWindow,
-		style = "text",
-		asciiGauge = false,
-		phase = 0,
-		tier = "normal",
-	} = options;
+	const { percent, contextWindow, style = "text", asciiGauge = false, phase = 0, tier = "normal" } = options;
 	if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) return "--";
 
 	if (style !== "gauge" && style !== "text+gauge") {
@@ -522,9 +367,7 @@ function toHomePath(path: string, home: string): string {
 	const homeNorm = home.replace(/\\/g, "/").replace(/\/+$/, "");
 	if (!homeNorm) return path;
 	const caseInsensitive =
-		/^[A-Za-z]:(?:\/|$)/.test(homeNorm) ||
-		/^\/\/[^/]/.test(homeNorm) ||
-		process.platform === "win32";
+		/^[A-Za-z]:(?:\/|$)/.test(homeNorm) || /^\/\/[^/]/.test(homeNorm) || process.platform === "win32";
 	if (caseInsensitive) {
 		if (
 			path.length >= homeNorm.length &&
@@ -581,10 +424,7 @@ function stripAnsi(text: string): string {
 	return text.replace(/\u001B\[[0-9;]*m/g, "");
 }
 
-export function formatGitBranchText(
-	branch: string,
-	maxLength: GitBranchMaxLength = "full",
-): string {
+export function formatGitBranchText(branch: string, maxLength: GitBranchMaxLength = "full"): string {
 	if (maxLength === "full" || visibleWidth(branch) <= maxLength) return branch;
 	return stripAnsi(truncateToWidth(branch, maxLength, "…"));
 }

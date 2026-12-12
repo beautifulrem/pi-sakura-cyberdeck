@@ -26,35 +26,7 @@ export const REPO_ROOT = resolve(HELPERS_DIR, "../..");
 export const ZENTUI_CONFIG_NAME = "sakura-cyberdeck-zentui.json";
 export const MATRIX_CONFIG_NAME = "sakura-cyberdeck-matrix.json";
 
-export const CLEAR_TERMINAL_ENV: Readonly<Record<string, undefined>> = Object.freeze({
-	NO_COLOR: undefined,
-	FORCE_COLOR: undefined,
-	PI_TRUE_COLOR: undefined,
-	COLORTERM: undefined,
-	TERM: undefined,
-	TMUX: undefined,
-	STY: undefined,
-	TERM_PROGRAM: undefined,
-	TERM_PROGRAM_VERSION: undefined,
-	KITTY_WINDOW_ID: undefined,
-	GHOSTTY_RESOURCES_DIR: undefined,
-	WT_SESSION: undefined,
-	ALACRITTY_WINDOW_ID: undefined,
-	ALACRITTY_SOCKET: undefined,
-	WEZTERM_PANE: undefined,
-	WEZTERM_EXECUTABLE: undefined,
-	ITERM_SESSION_ID: undefined,
-	VTE_VERSION: undefined,
-	KONSOLE_VERSION: undefined,
-	DOMTERM: undefined,
-	COLORFGBG: undefined,
-	VSCODE_PID: undefined,
-	ZED_TERM: undefined,
-	WARP_SESSION_ID: undefined,
-	WARP_TERMINAL_SESSION_UUID: undefined,
-	ORCA_IMAGE_PROTOCOL: undefined,
-	TERMINAL_EMULATOR: undefined,
-});
+export { CLEAR_TERMINAL_ENV } from "../../test/terminal-env.ts";
 
 const activeSandboxes = new Set<string>();
 let exitSweepRegistered = false;
@@ -167,7 +139,7 @@ export function getActiveSandboxCount(): number {
 }
 
 export function cleanupAllSandboxes(): void {
-	for (const dir of [...activeSandboxes]) {
+	for (const dir of activeSandboxes) {
 		try {
 			removeSandboxDir(dir);
 		} finally {
@@ -314,7 +286,7 @@ export function createGitRepo(sandbox: TempSandbox, options: GitRepoOptions = {}
 	if (wantsInitialCommit) {
 		const seedFiles: Record<string, string> = {
 			"README.md": "# fixture repo\nline 2\nline 3\n",
-			...(options.initialFiles ?? {}),
+			...options.initialFiles,
 		};
 		for (const file of Object.keys(options.modified ?? {})) {
 			if (!(file in seedFiles)) {

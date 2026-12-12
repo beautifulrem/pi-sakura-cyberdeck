@@ -58,6 +58,43 @@ function themeSyntaxSignature(theme: Theme, mode: ColorMode): string {
 	return sig;
 }
 
+type ShellPreview = {
+	command: string;
+	style: string;
+	globalTheme: unknown;
+	width: number;
+	expanded: boolean;
+	timeout: unknown;
+	hint: string;
+};
+
+function samePreview(cached: ShellPreview, next: ShellPreview): boolean {
+	return (
+		cached.command === next.command &&
+		cached.style === next.style &&
+		cached.globalTheme === next.globalTheme &&
+		cached.width === next.width &&
+		cached.expanded === next.expanded &&
+		Object.is(cached.timeout, next.timeout) &&
+		cached.hint === next.hint
+	);
+}
+
+function highlightCommand(raw: string, language: string, mode: ColorMode): string {
+	// Preserve physical lines and indentation. Sanitize only the display copy.
+	const command = raw
+		.split("\n")
+		.map((line) => sanitizeDisplayText(line.replace(/\t/g, "    ")))
+		.join("\n");
+	if (mode === "none") return command;
+	try {
+		const lines = highlightCode(command, language);
+		return Array.isArray(lines) ? lines.join("\n") : command;
+	} catch {
+		return command;
+	}
+}
+
 /** Only the call header changes. Pi still owns execution, timers, results and truncation notices. */
 class ShellCall implements Component {
 	native: Component | undefined;
@@ -68,22 +105,7 @@ class ShellCall implements Component {
 	private prompt: string;
 	private readonly promptWidth: number;
 	private enabled: () => boolean;
-	private syntaxCommand: string | undefined;
-	private syntaxStyle = "";
-	private syntaxGlobalTheme: unknown;
-	private highlighted = "";
-	private cache:
-		| {
-				command: string;
-				style: string;
-				globalTheme: unknown;
-				width: number;
-				expanded: boolean;
-				timeout: unknown;
-				hint: string;
-				lines: readonly string[];
-		  }
-		| undefined;
+	private cache: (ShellPreview & { lines: readonly string[]; highlighted: string }) | undefined;
 
 	constructor(language: string, prompt: string, enabled: () => boolean) {
 		this.language = language;
@@ -101,11 +123,32 @@ class ShellCall implements Component {
 	invalidate() {
 		const key = themeCacheKey(this.theme);
 		if (key) themeStyleCache.delete(key);
-		this.syntaxCommand = undefined;
-		this.syntaxStyle = "";
-		this.syntaxGlobalTheme = undefined;
 		this.cache = undefined;
 		this.native?.invalidate();
+	}
+
+	private wrapPreview(preview: ShellPreview, highlighted: string): readonly string[] {
+		const { width: safeWidth, expanded, timeout, hint } = preview;
+		const suffix =
+			typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+				? safeThemeFg(this.theme, "muted", ` (timeout ${timeout}s)`)
+				: "";
+		const prompt = safeThemeFg(this.theme, "accent", `${this.prompt} `);
+		const text = safeThemeFg(this.theme, "toolOutput", highlighted || "...") + suffix;
+		// Hanging indent is visual only: never insert shell operators/newlines into the actual command.
+		const indent = safeWidth >= this.promptWidth + 3 ? this.promptWidth + 1 : 0;
+		const rows = wrapTextWithAnsi(text, Math.max(1, safeWidth - indent));
+		const shown = expanded ? rows : rows.slice(0, PREVIEW_LINES);
+		const lines = shown.map((row, i) => `${i === 0 && indent ? prompt : " ".repeat(indent)}${row}`);
+		if (shown.length < rows.length) {
+			lines.push(
+				truncateToWidth(
+					safeThemeFg(this.theme, "muted", `… +${rows.length - shown.length} lines · ${hint}`),
+					safeWidth,
+				),
+			);
+		}
+		return lines.map((line) => truncateToWidth(line, safeWidth, ""));
 	}
 
 	render(width: number): readonly string[] {
@@ -116,72 +159,11 @@ class ShellCall implements Component {
 		}
 		const mode = getColorMode();
 		const style = themeSyntaxSignature(this.theme, mode);
-		const globalTheme =
-			mode === "none" ? undefined : (globalThis as Record<symbol, unknown>)[PI_THEME_KEY];
+		const globalTheme = mode === "none" ? undefined : (globalThis as Record<symbol, unknown>)[PI_THEME_KEY];
 		const timeout = this.args.timeout;
 		const rawHint = this.context.keyHint?.("app.tools.expand", "to expand") ?? "expand tool output";
 		const hint = mode === "none" ? sanitizeDisplayText(rawHint) : rawHint;
-		const cached = this.cache;
-		if (
-			cached &&
-			cached.command === this.args.command &&
-			cached.style === style &&
-			cached.globalTheme === globalTheme &&
-			cached.width === safeWidth &&
-			cached.expanded === this.context.expanded &&
-			Object.is(cached.timeout, timeout) &&
-			cached.hint === hint
-		) {
-			return cached.lines;
-		}
-		// Preserve physical lines and indentation; only remove terminal controls from display text.
-		const command = this.args.command
-			.split("\n")
-			.map((line) => sanitizeDisplayText(line.replace(/\t/g, "    ")))
-			.join("\n");
-		if (
-			command !== this.syntaxCommand ||
-			style !== this.syntaxStyle ||
-			globalTheme !== this.syntaxGlobalTheme
-		) {
-			// ponytail: Pi's grammar covers shell syntax; embedded heredoc/python -c grammars need an AST renderer.
-			if (mode === "none") {
-				this.highlighted = command;
-			} else {
-				try {
-					const highlightedLines = highlightCode(command, this.language);
-					this.highlighted = Array.isArray(highlightedLines)
-						? highlightedLines.join("\n")
-						: command;
-				} catch {
-					this.highlighted = command;
-				}
-			}
-			this.syntaxCommand = command;
-			this.syntaxStyle = style;
-			this.syntaxGlobalTheme = globalTheme;
-		}
-		const suffix =
-			typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
-				? safeThemeFg(this.theme, "muted", ` (timeout ${timeout}s)`)
-				: "";
-		const prompt = safeThemeFg(this.theme, "accent", `${this.prompt} `);
-		const text = safeThemeFg(this.theme, "toolOutput", this.highlighted || "...") + suffix;
-		// Hanging indent is visual only: never insert shell operators/newlines into the actual command.
-		const indent = safeWidth >= this.promptWidth + 3 ? this.promptWidth + 1 : 0;
-		const rows = wrapTextWithAnsi(text, Math.max(1, safeWidth - indent));
-		const shown = this.context.expanded ? rows : rows.slice(0, PREVIEW_LINES);
-		const lines = shown.map((row, i) => `${i === 0 && indent ? prompt : " ".repeat(indent)}${row}`);
-		if (shown.length < rows.length) {
-			lines.push(
-				truncateToWidth(
-					safeThemeFg(this.theme, "muted", `… +${rows.length - shown.length} lines · ${hint}`),
-					safeWidth,
-				),
-			);
-		}
-		const rendered = lines.map((line) => truncateToWidth(line, safeWidth, ""));
-		this.cache = {
+		const preview: ShellPreview = {
 			command: this.args.command,
 			style,
 			globalTheme,
@@ -189,9 +171,22 @@ class ShellCall implements Component {
 			expanded: this.context.expanded,
 			timeout,
 			hint,
-			lines: rendered,
 		};
-		return rendered;
+		const cached = this.cache;
+		if (cached && samePreview(cached, preview)) return cached.lines;
+
+		// A resize or expansion only changes wrapping. Reuse the sanitized,
+		// highlighted source without splitting the entire command again.
+		const highlighted =
+			cached &&
+			cached.command === preview.command &&
+			cached.style === style &&
+			cached.globalTheme === globalTheme
+				? cached.highlighted
+				: highlightCommand(preview.command, this.language, mode);
+		const lines = this.wrapPreview(preview, highlighted);
+		this.cache = { ...preview, highlighted, lines };
+		return lines;
 	}
 }
 
@@ -203,8 +198,10 @@ export function registerShellCallRenderer(pi: ExtensionAPI, enabled: () => boole
 		return {
 			...original,
 			renderCall(args, theme, context) {
-				const component = context.lastComponent instanceof ShellCall
-					? context.lastComponent : new ShellCall(name === "bash" ? "bash" : "powershell", name === "bash" ? "❯" : "PS>", enabled);
+				const component =
+					context.lastComponent instanceof ShellCall
+						? context.lastComponent
+						: new ShellCall(name === "bash" ? "bash" : "powershell", name === "bash" ? "❯" : "PS>", enabled);
 				// The native call renderer starts Pi's timer and may maintain row-local state.
 				component.native = original.renderCall!(args, theme, { ...context, lastComponent: component.native });
 				component.update(args, theme, context);

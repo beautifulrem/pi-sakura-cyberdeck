@@ -146,3 +146,17 @@ test("selector border patches leave no own render on Pi selector prototypes afte
 	assert.ok(!has(SettingsSelectorComponent.prototype, "render"));
 	assert.equal(ModelSelectorComponent.prototype.render, Container.prototype.render);
 });
+
+test("a read-only render method leaves no stale registration and can be patched once writable", () => {
+	const { Own } = makeClasses();
+	const prototype = Own.prototype;
+	const patch = () => installPrototypePatch(prototype, "render", "tool-execution-render", () => "patched");
+	Object.defineProperty(prototype, "render", { writable: false });
+	assert.throws(patch, TypeError);
+	assert.equal(has(prototype, ZENTUI_PROTOTYPE_PATCH_REGISTRY), false);
+	Object.defineProperty(prototype, "render", { writable: true });
+	const cleanup = patch();
+	assert.equal(new Own().render(), "patched");
+	cleanup();
+	assert.equal(new Own().render(), "own");
+});

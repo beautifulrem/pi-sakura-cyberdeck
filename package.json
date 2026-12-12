@@ -1,8 +1,9 @@
 {
   "name": "pi-sakura-cyberdeck",
-  "version": "1.5.8",
+  "version": "1.6.0",
   "description": "Lightweight Sakura Macaron visual pack for Pi: theme, cyberdeck header, macaron Zentui chrome, Claude-style shimmer, optional matrix rain.",
   "type": "module",
+  "packageManager": "npm@11.21.3",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -37,7 +38,8 @@
     "check": "node scripts/check.mjs",
     "dev:setup": "node scripts/dev-setup.mjs",
     "typecheck": ".dev/node_modules/.bin/tsc -p tsconfig.json",
-    "test": "node --no-warnings --import ./test/register.mjs --test \"test/**/*.test.ts\"",
+    "test": "node --no-warnings --import ./test/setup.mjs --test --test-concurrency=4 \"test/**/*.test.ts\"",
+    "test:host": "node --no-warnings --import ./test/setup.mjs --test test/smoke.test.ts",
     "test:e2e": "node e2e/run.mjs --tier=all",
     "verify": "npm run check && npm run typecheck && npm test",
     "pack:check": "npm pack --dry-run"

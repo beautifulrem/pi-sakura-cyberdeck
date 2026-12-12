@@ -387,3 +387,13 @@ test("matrix component invalidates on colorMode switch, pauses on ui_prompt, sto
   assert.ok(widgetClears > clearsBefore);
 });
 
+
+test("malformed numeric fields fall back and saves preserve settings from future Matrix versions", (t) => {
+  assert.deepEqual(normalizeConfig({ fps: true, height: [6], density: { toString: null } }), DEFAULT_CONFIG);
+  const dir = mkdtempSync(join(tmpdir(), "matrix-future-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "settings.json");
+  writeFileSync(path, JSON.stringify({ future: { option: 42 }, enabled: false }));
+  assert.equal(saveConfig({ ...DEFAULT_CONFIG, enabled: true }, path), undefined);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { future: { option: 42 }, ...DEFAULT_CONFIG, enabled: true });
+});

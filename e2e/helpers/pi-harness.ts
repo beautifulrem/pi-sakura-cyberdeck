@@ -101,6 +101,7 @@ export type PackExtensionKey = (typeof PACK_EXTENSIONS)[number];
 
 export interface PackageManifest {
 	name: string;
+	packageManager: string;
 	version: string;
 	files?: string[];
 	peerDependencies?: Record<string, string>;
@@ -1106,7 +1107,7 @@ export async function createPiHost(options: PiHostOptions = {}): Promise<PiHostD
 		let toolsExpanded = false;
 		let editorText = "";
 
-		const settings: Record<string, unknown> = { ...(options.settings ?? {}) };
+		const settings: Record<string, unknown> = { ...options.settings };
 		const keybindings: KeybindingsManager =
 			options.keybindings ?? (customKeybindingsDepth > 0 ? getKeybindings() : createDefaultKeybindings());
 		// Sync Pi TUI global keybindings manager (matching Pi 1.7.0 interactive-mode.js:478)
@@ -1217,7 +1218,7 @@ export async function createPiHost(options: PiHostOptions = {}): Promise<PiHostD
 			invalidateCount: 0,
 			requestRender(): void {
 				tui.requestRenderCount += 1;
-				for (const listener of [...renderWaiters]) {
+				for (const listener of Array.from(renderWaiters)) {
 					listener();
 				}
 			},
@@ -1268,7 +1269,8 @@ export async function createPiHost(options: PiHostOptions = {}): Promise<PiHostD
 			const set = listeners.get(event);
 			if (!set || set.size === 0) return [];
 			const results: unknown[] = [];
-			for (const handler of [...set]) {
+			// Snapshot the listeners before awaiting handlers that may register more.
+			for (const handler of Array.from(set)) {
 				results.push(await handler(eventObj, ctx));
 			}
 			return results;
@@ -2019,7 +2021,7 @@ export async function createPiHost(options: PiHostOptions = {}): Promise<PiHostD
 			},
 			emitBranchChange(nextBranch: string | null): void {
 				currentGitBranch = nextBranch;
-				for (const cb of [...branchListeners]) {
+				for (const cb of Array.from(branchListeners)) {
 					cb();
 				}
 				tui.requestRender();

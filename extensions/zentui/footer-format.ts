@@ -1,3 +1,5 @@
+import { LruCache } from "../shared/lru-cache";
+
 /**
  * Starship-style footer format string parser and renderer.
  *
@@ -6,6 +8,37 @@
  * Supports conditional groups: `( ... )` is dropped when every nested
  * variable (and nested group) renders empty.
  */
+
+/**
+ * Alias → canonical variable name mapping for `footerFormat`.
+ * `$fill` is special (not a variable) and handled by the parser.
+ */
+export const FOOTER_FORMAT_ALIASES: Record<string, string> = {
+	directory: "cwd",
+	branch: "git_branch",
+	status: "git_status",
+	state: "git_state",
+	commit: "git_commit",
+	tag: "git_tag",
+	duration: "session_duration",
+	separator: "sep",
+};
+
+export function canonicalFormatVar(raw: string): string {
+	return Object.hasOwn(FOOTER_FORMAT_ALIASES, raw) ? FOOTER_FORMAT_ALIASES[raw]! : raw;
+}
+
+const canonicalCache = new WeakMap<readonly FormatToken[], ReadonlySet<string>>();
+
+/** All consumers agree about aliases, including names inside conditional groups. */
+export function canonicalFormatVariables(format: string): ReadonlySet<string> {
+	const tokens = parseFooterFormat(format);
+	const cached = canonicalCache.get(tokens);
+	if (cached) return cached;
+	const result = new Set(Array.from(collectFormatVariables(tokens), canonicalFormatVar));
+	canonicalCache.set(tokens, result);
+	return result;
+}
 
 type GroupToken = {
 	kind: "group";
@@ -31,8 +64,7 @@ const TOKEN_REGEX = /\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}|\$([a-zA-Z_][a-zA-Z0-9_]*)/y
  */
 const NON_CONTENT_VARS = new Set(["sep", "separator"]);
 
-const PARSE_CACHE_LIMIT = 8;
-const parseCache = new Map<string, FormatToken[]>();
+const parseCache = new LruCache<FormatToken[]>(8);
 const formatVariablesCache = new WeakMap<readonly FormatToken[], ReadonlySet<string>>();
 
 /**
@@ -46,16 +78,8 @@ const formatVariablesCache = new WeakMap<readonly FormatToken[], ReadonlySet<str
 export function parseFooterFormat(format: string): FormatToken[] {
 	if (!format) return [];
 	const cached = parseCache.get(format);
-	if (cached) {
-		parseCache.delete(format);
-		parseCache.set(format, cached);
-		return cached;
-	}
+	if (cached) return cached;
 	const tokens = parseTokensIterative(format);
-	if (parseCache.size >= PARSE_CACHE_LIMIT) {
-		const oldest = parseCache.keys().next().value;
-		if (oldest !== undefined) parseCache.delete(oldest);
-	}
 	parseCache.set(format, tokens);
 	return tokens;
 }
@@ -285,16 +309,11 @@ const WS_STICKY = /\s+/y;
 /** An SGR made only of resets: full reset or attribute/colour "off" codes (22–29, 39, 49, 59). */
 const CLOSE_SGR_EXACT = /^\x1b\[(?:(?:0|2[2-9]|39|49|59)(?:;(?:0|2[2-9]|39|49|59))*)?m$/;
 
-const GLYPH_CACHE_LIMIT = 16;
-const glyphListCache = new Map<string, readonly string[]>();
+const glyphListCache = new LruCache<readonly string[]>(16);
 
 function getSeparatorGlyphs(glyph: string): readonly string[] {
 	const cached = glyphListCache.get(glyph);
-	if (cached) {
-		glyphListCache.delete(glyph);
-		glyphListCache.set(glyph, cached);
-		return cached;
-	}
+	if (cached) return cached;
 	// Always treat the classic pipe as a separator too (custom format text often uses it).
 	const trimmed = glyph.trim();
 	const glyphs =
@@ -303,10 +322,6 @@ function getSeparatorGlyphs(glyph: string): readonly string[] {
 				? [trimmed, "|"]
 				: ["|", trimmed]
 			: ["|"];
-	if (glyphListCache.size >= GLYPH_CACHE_LIMIT) {
-		const oldest = glyphListCache.keys().next().value;
-		if (oldest !== undefined) glyphListCache.delete(oldest);
-	}
 	glyphListCache.set(glyph, glyphs);
 	return glyphs;
 }

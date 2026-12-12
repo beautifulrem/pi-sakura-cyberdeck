@@ -3,17 +3,7 @@
 // Supports --tier=1|2|3|4|all, --host-root=<path>, --list, --reporter=<name>, --test-name-pattern=<regex>, --help.
 
 import { spawnSync } from "node:child_process";
-import {
-	chmodSync,
-	existsSync,
-	lstatSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,35 +11,6 @@ const E2E_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(E2E_DIR, "..");
 const VALID_TIERS = new Set(["1", "2", "3", "4", "all"]);
 const TIER_FILE_RE = /^tier([1-4])-.+\.test\.ts$/;
-const AMBIENT_TERMINAL_ENV_KEYS = [
-	"NO_COLOR",
-	"FORCE_COLOR",
-	"PI_TRUE_COLOR",
-	"COLORTERM",
-	"TERM",
-	"TMUX",
-	"STY",
-	"TERM_PROGRAM",
-	"TERM_PROGRAM_VERSION",
-	"KITTY_WINDOW_ID",
-	"GHOSTTY_RESOURCES_DIR",
-	"WT_SESSION",
-	"ALACRITTY_WINDOW_ID",
-	"ALACRITTY_SOCKET",
-	"WEZTERM_PANE",
-	"WEZTERM_EXECUTABLE",
-	"ITERM_SESSION_ID",
-	"VTE_VERSION",
-	"KONSOLE_VERSION",
-	"DOMTERM",
-	"COLORFGBG",
-	"VSCODE_PID",
-	"ZED_TERM",
-	"WARP_SESSION_ID",
-	"WARP_TERMINAL_SESSION_UUID",
-	"ORCA_IMAGE_PROTOCOL",
-	"TERMINAL_EMULATOR",
-];
 
 function usageText() {
 	return [
@@ -326,67 +287,9 @@ function main() {
 		process.exit(1);
 	}
 
-	const restoreWritableRecursive = (targetPath) => {
-		let st;
-		try {
-			st = lstatSync(targetPath);
-		} catch {
-			return;
-		}
-		if (st.isSymbolicLink()) return;
-		if (st.isDirectory()) {
-			try {
-				chmodSync(targetPath, 0o700);
-			} catch {
-				// Ignore best-effort permission reset during cleanup.
-			}
-			let entries = [];
-			try {
-				entries = readdirSync(targetPath);
-			} catch {
-				return;
-			}
-			for (const entry of entries) {
-				restoreWritableRecursive(join(targetPath, entry));
-			}
-		} else {
-			try {
-				chmodSync(targetPath, 0o600);
-			} catch {
-				// Ignore best-effort permission reset during cleanup.
-			}
-		}
-	};
-
-	let createdAgentDir = null;
-	const cleanupCreatedAgentDir = () => {
-		if (!createdAgentDir) return;
-		const dir = createdAgentDir;
-		createdAgentDir = null;
-		try {
-			rmSync(dir, { recursive: true, force: true });
-		} catch {
-			try {
-				restoreWritableRecursive(dir);
-				rmSync(dir, { recursive: true, force: true });
-			} catch {
-				// Best-effort cleanup of runner-created agent dir.
-			}
-		}
-	};
-
 	const env = { ...process.env, PI_HOST_ROOT: host.piCodingAgentDir };
 	delete env.NODE_TEST_CONTEXT;
-	for (const key of AMBIENT_TERMINAL_ENV_KEYS) {
-		delete env[key];
-	}
-	if (!env.PI_CODING_AGENT_DIR) {
-		createdAgentDir = mkdtempSync(join(tmpdir(), "sakura-e2e-runner-agent-"));
-		env.PI_CODING_AGENT_DIR = createdAgentDir;
-		process.on("exit", cleanupCreatedAgentDir);
-	}
-
-	const nodeArgs = ["--no-warnings", "--import", "./test/register.mjs", "--test"];
+	const nodeArgs = ["--no-warnings", "--import", "./test/setup.mjs", "--test", "--test-concurrency=3"];
 	if (opts.reporter) {
 		nodeArgs.push("--test-reporter", opts.reporter);
 	}
@@ -395,23 +298,9 @@ function main() {
 	}
 	nodeArgs.push(...files);
 
-	let exitCode = 1;
-	try {
-		const result = spawnSync(process.execPath, nodeArgs, {
-			cwd: REPO_ROOT,
-			env,
-			stdio: "inherit",
-		});
-		if (result.error) {
-			process.stderr.write(`Error spawning node test runner: ${result.error.message}\n`);
-			exitCode = 1;
-		} else {
-			exitCode = result.status ?? (result.signal ? 128 : 1);
-		}
-	} finally {
-		cleanupCreatedAgentDir();
-	}
-	process.exit(exitCode);
+	const result = spawnSync(process.execPath, nodeArgs, { cwd: REPO_ROOT, env, stdio: "inherit" });
+	if (result.error) process.stderr.write(`Error spawning node test runner: ${result.error.message}\n`);
+	process.exit(result.status ?? (result.signal ? 128 : 1));
 }
 
 main();

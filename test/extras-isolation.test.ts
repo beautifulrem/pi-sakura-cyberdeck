@@ -8,6 +8,27 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
+test("suite setup isolates an inherited Pi profile and a colorless terminal before loading extensions", () => {
+	const env = {
+		...process.env,
+		PI_CODING_AGENT_DIR: root,
+		NO_COLOR: "1",
+		TERM: "dumb",
+		COLORTERM: "truecolor",
+		PI_TRUE_COLOR: "1",
+	};
+	const script = `
+		const { getColorMode } = await import("./extensions/shared/color.ts");
+		console.log(JSON.stringify([process.env.PI_CODING_AGENT_DIR, getColorMode()]));
+	`;
+	const result = execFileSync(process.execPath, ["--import", "./test/setup.mjs", "--input-type=module", "-e", script], {
+		cwd: root, env, encoding: "utf8", timeout: 20_000,
+	});
+	const [profile, mode] = JSON.parse(result);
+	assert.match(profile, /sakura-test-agent-/);
+	assert.equal(mode, "256color");
+});
+
 // Extensions resolve their config paths lazily from Pi's agent dir. A test run
 // started without PI_CODING_AGENT_DIR must still never read or write ~/.pi/agent.
 test("test harness points Pi's agent dir away from the developer's home", () => {

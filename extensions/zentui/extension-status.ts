@@ -104,6 +104,10 @@ function consumeStringSequence(value: string, start: number, allowBel: boolean):
 	return value.length;
 }
 
+function isIntermediateByte(code: number): boolean {
+	return code >= 0x20 && code <= 0x2f;
+}
+
 function consumeEscapeSequence(value: string, start: number): { end: number; safeSgr?: string } {
 	if (start + 1 >= value.length) return { end: start + 1 };
 	const next = value.charCodeAt(start + 1);
@@ -112,21 +116,11 @@ function consumeEscapeSequence(value: string, start: number): { end: number; saf
 	if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
 		return { end: consumeStringSequence(value, start, false) };
 	}
-	if (next >= 0x20 && next <= 0x2f) {
-		let pos = start + 2;
-		while (pos < value.length) {
-			const code = value.charCodeAt(pos);
-			if (code >= 0x20 && code <= 0x2f) {
-				pos += 1;
-				continue;
-			}
-			if (code >= 0x30 && code <= 0x7e) return { end: pos + 1 };
-			return { end: pos };
-		}
-		return { end: pos };
-	}
-	if (next >= 0x30 && next <= 0x7e) return { end: start + 2 };
-	return { end: start + 1 };
+	// Other ESC sequences consist of zero or more intermediate bytes, then a final byte.
+	let end = start + 1;
+	while (end < value.length && isIntermediateByte(value.charCodeAt(end))) end++;
+	const final = value.charCodeAt(end);
+	return { end: final >= 0x30 && final <= 0x7e ? end + 1 : end };
 }
 
 function cleanTextChunk(chunk: string): string {

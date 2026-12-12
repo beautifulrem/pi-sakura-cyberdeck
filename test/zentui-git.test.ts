@@ -158,3 +158,7 @@ test("applyProjectRefreshToState treats aborted probe results as a no-op without
 	assert.equal(state.runtime?.version, "v22.0.0");
 	assert.equal(state.packageVersion?.version, "1.0.0");
 });
+
+test("numstat ignores empty, decimal, and exponent fields from malformed output", () => {
+	assert.deepEqual(parseGitNumstat("1\t2\tok\n1e3\t2\tx\n\t9\tx\n0.5\t0\tx\n"), { added: 1, deleted: 2 });
+});

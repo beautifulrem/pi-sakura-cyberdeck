@@ -1145,11 +1145,15 @@ test("Static invariant: zero un-unref'd setTimeout/setInterval/setImmediate time
 	for (const file of listTsFiles(EXT_ROOT)) {
 		const source = readFileSync(file, "utf8");
 		const result = findUnunrefedTimers(source, relative(ROOT, file), ts);
+		// Moving timers to SessionLifecycle.defer removes creation sites. Check
+		// the analyzer sees every direct call instead of requiring a fixed count.
+		const directCalls = source.match(/^[^/\n]*\b(?:setTimeout|setInterval|setImmediate)\s*\(/gm) ?? [];
+		assert.ok(result.totalTimers >= directCalls.length, `missed timer sites in ${file}`);
 		totalTimers += result.totalTimers;
 		unrefMissing.push(...result.unrefMissing);
 	}
 
-	assert.ok(totalTimers >= 8, `expected at least 8 extension timers, found ${totalTimers}`);
+	assert.ok(totalTimers > 0, "timer verification must inspect real extension timers");
 	assert.deepEqual(unrefMissing, [], `found un-unref'd timers: ${unrefMissing.join(", ")}`);
 });
 
@@ -1588,16 +1592,11 @@ test("Static invariant self-check: sound AST timer verifier catches all un-unref
 	assert.deepEqual(validRes.unrefMissing, []);
 });
 
-test("Static invariant: refactored hotspots stay strictly below McCabe CC 15", async () => {
+test("Static invariant: all extension functions stay strictly below McCabe CC 15", async () => {
 	const ts = await loadTypeScript();
 	assert.ok(ts, "typescript compiler available in .dev/");
 
-	const hotspots = [
-		"extensions/zentui/footer.ts",
-		"extensions/zentui/footer-segments.ts",
-		"extensions/zentui/git.ts",
-		"extensions/zentui/settings-command.ts",
-	];
+	const extensionFiles = listTsFiles(EXT_ROOT);
 
 	const computeCc = (fnNode: TsNode): number => {
 		let cc = 1;
@@ -1633,8 +1632,8 @@ test("Static invariant: refactored hotspots stay strictly below McCabe CC 15", a
 	};
 
 	const violations: string[] = [];
-	for (const rel of hotspots) {
-		const file = join(ROOT, rel);
+	for (const file of extensionFiles) {
+		const rel = relative(ROOT, file);
 		const source = readFileSync(file, "utf8");
 		const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
 		const visit = (node: TsNode) => {
@@ -1655,5 +1654,5 @@ test("Static invariant: refactored hotspots stay strictly below McCabe CC 15", a
 		visit(sf as TsNode);
 	}
 
-	assert.deepEqual(violations, [], `hotspot complexity violations (target < 15): ${violations.join("; ")}`);
+	assert.deepEqual(violations, [], `extension complexity violations (target < 15): ${violations.join("; ")}`);
 });

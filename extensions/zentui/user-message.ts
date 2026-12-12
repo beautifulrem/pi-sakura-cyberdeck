@@ -1,4 +1,4 @@
-import { type Theme, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { getColorMode, paintFg, type RGB } from "../shared/color";
 import { normalizeWidth, resolveRightInset, sameLines } from "../shared/tui-context";
@@ -12,6 +12,7 @@ import {
 	stripPanelBg,
 	USER_MESSAGE_BG_TOKENS,
 } from "./panel-bg";
+import { componentPrototype } from "./host-components";
 import { installPrototypePatch } from "./prototype-patch-registry";
 import { safeThemeFg } from "./style";
 
@@ -84,9 +85,11 @@ export function installUserMessageStyle(
 	getConfig?: () => PolishedTuiConfig,
 	getRightInset?: () => number,
 ): Cleanup {
+	const prototype = componentPrototype("UserMessageComponent");
+	if (!prototype) return () => {};
 	const cards = new WeakMap<object, UserMessageCard>();
 	return installPrototypePatch(
-		UserMessageComponent.prototype,
+		prototype,
 		"render",
 		"user-message-render",
 		({ predecessor, receiver, args }) => {

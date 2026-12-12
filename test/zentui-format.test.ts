@@ -272,3 +272,18 @@ test("formatCwdLabel handles Windows case-insensitive home matching and refreshe
 	process.env.HOME = "/tmp/zentui-home-b";
 	assert.equal(formatCwdLabel("/tmp/zentui-home-b/work", "", { mode: "full" }), "~/work");
 });
+
+test("identical session IDs never leak usage, context or cost between Pi managers", () => {
+	invalidateSessionCaches();
+	const first = fakeSession([{ type: "usage", usage: usage(100, 2, 0, 0, 0.5) }]);
+	const second = fakeSession([{ type: "usage", usage: usage(3, 4) }]);
+	assert.equal(getUsageTotals(first.ctx).cost, 0.5);
+	getCachedContextUsage(first.ctx);
+	assert.equal(getUsageTotals(second.ctx).input, 3);
+	getCachedContextUsage(second.ctx);
+	assert.deepEqual(second.counts(), { contextCalls: 1, getEntriesCalls: 1 });
+	assert.equal(getUsageTotals(first.ctx).input, 100);
+	assert.equal(first.counts().getEntriesCalls, 1);
+	const disposed = { get sessionManager(): never { throw new Error("session closed"); } };
+	assert.equal(getUsageTotals(disposed).cost, 0);
+});

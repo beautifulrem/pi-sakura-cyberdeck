@@ -215,6 +215,15 @@ test("readRuntimeInfo handles missing cwd, file-as-cwd, unreadable cwd, and .nvm
 		const r2 = await readRuntimeInfo(proj);
 		assert.equal(r2.kind, "ok");
 		if (r2.kind === "ok") assert.equal(r2.runtime?.version, "v22.5.0");
+
+		// Changing PATH selects another version even with identical pin files.
+		const otherBin = join(root, "other-bin");
+		mkdirSync(otherBin);
+		writeExecutable(join(otherBin, "node"), "#!/bin/sh\necho v24.1.0\n");
+		process.env.PATH = `${otherBin}${delimiter}${savedPath ?? ""}`;
+		const r3 = await readRuntimeInfo(proj);
+		assert.equal(r3.kind, "ok");
+		if (r3.kind === "ok") assert.equal(r3.runtime?.version, "v24.1.0");
 	}
 });
 

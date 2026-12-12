@@ -311,3 +311,12 @@ test("splitTaggedThinking stays linear on large thinking blocks with late tilde 
 		);
 	}
 });
+
+test("large runs of tagged assistant blocks keep separate closings and ignored fenced examples", () => {
+	const blocks = "<think>\ntext\n</think>\n".repeat(10_000);
+	const segments = splitTaggedThinking(blocks + "<think>\n~~~\n</think>\n~~~\nend\n</think>");
+	assert.equal(segments?.filter((part) => part.kind === "thinking").length, 10_001);
+	const last = segments?.at(-1);
+	assert.ok(last?.kind === "thinking" && last.closed);
+	assert.equal(last.body, "\n~~~\n</think>\n~~~\nend\n");
+});
