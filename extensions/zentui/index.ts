@@ -178,7 +178,19 @@ export default function (pi: ExtensionAPI) {
 
 	const installPrototypePatches = (ctx: ExtensionContext) => {
 		if (prototypePatchesInstalled) return;
-		const getTranscriptRightInset = () => transcriptRightInset(pi, activeTui);
+		// Pi clones all settings on each read. Share only the inset across cards
+		// rendered synchronously, then recheck the scrollbar on the next turn.
+		let fullscreenInset: number | undefined;
+		const getTranscriptRightInset = () => {
+			if (activeTui?.mode !== "fullscreen") return transcriptRightInset(pi, activeTui);
+			if (fullscreenInset === undefined) {
+				fullscreenInset = transcriptRightInset(pi, activeTui);
+				queueMicrotask(() => {
+					fullscreenInset = undefined;
+				});
+			}
+			return fullscreenInset;
+		};
 		const cleanup = installComponents([
 			() => installSelectorBorderStyle(getActiveTheme),
 			() => installUserMessageStyle(getActiveTheme, getCurrentConfig, getTranscriptRightInset),

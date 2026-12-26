@@ -120,14 +120,13 @@ export function installUserMessageStyle(
 			const activeTheme = getTheme?.();
 			const railTheme = config?.colorSources?.userMessages === "theme" ? activeTheme : undefined;
 			const bgWrappers = collectPanelBgWrappers(USER_MESSAGE_BG_TOKENS, activeTheme);
-			// The brand frame stays gradient; colorSources.userMessages controls the rail only.
-			const border = renderSakuraFrameGradient("─".repeat(cardWidth));
 			const paintedRail = rail.text
 				? railTheme
 					? safeThemeFg(railTheme, "accent", rail.text)
 					: paintFg(RAIL_RGB, rail.text)
 				: "";
-			const chromeKey = `${cardWidth}\0${paintedRail}\0${border}\0${getColorMode()}\0${panelBgSignature(bgWrappers)}`;
+			// The brand gradient depends only on card width and color mode.
+			const chromeKey = `${cardWidth}\0${paintedRail}\0${getColorMode()}\0${panelBgSignature(bgWrappers)}`;
 			const cached = cards.get(receiver as object);
 			if (
 				cached &&
@@ -137,7 +136,7 @@ export function installUserMessageStyle(
 			) {
 				return cached.lines;
 			}
-			const card = renderUserMessageCard(lines, cardWidth, paintedRail, border, bgWrappers);
+			const card = renderUserMessageCard(lines, cardWidth, paintedRail, undefined, bgWrappers);
 			cards.set(receiver as object, { width, chromeKey, inner: lines, lines: card });
 			return card;
 		},
