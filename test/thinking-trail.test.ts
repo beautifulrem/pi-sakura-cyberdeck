@@ -312,6 +312,17 @@ test("splitTaggedThinking stays linear on large thinking blocks with late tilde 
 	}
 });
 
+test("adjacent thinking tags share the line scan, including the final unterminated line", () => {
+	const count = 120_000;
+	const input = "<think>a</think><think>b</think>\n" + "<think>x</think>".repeat(count) + "tail";
+	const start = performance.now();
+	const segments = splitTaggedThinking(input);
+	const elapsed = performance.now() - start;
+	assert.equal(segments?.length, count + 4);
+	assert.deepEqual(segments?.at(-1), { kind: "text", text: "tail" });
+	assert.ok(elapsed < 1_000, `adjacent tag scan took ${elapsed.toFixed(1)}ms`);
+});
+
 test("large runs of tagged assistant blocks keep separate closings and ignored fenced examples", () => {
 	const blocks = "<think>\ntext\n</think>\n".repeat(10_000);
 	const segments = splitTaggedThinking(blocks + "<think>\n~~~\n</think>\n~~~\nend\n</think>");
