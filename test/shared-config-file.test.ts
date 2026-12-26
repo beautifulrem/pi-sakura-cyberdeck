@@ -160,6 +160,19 @@ test("readJsonConfigFile resolves valid symlinks and distinguishes dangling syml
 	assert.equal(readJsonConfigFile(loopA).kind, "unreadable");
 });
 
+test("atomic saves preserve the last readable config when UTF-8 output exceeds the limit", (t) => {
+	const dir = withTempDir(t);
+	const path = join(dir, "config.json");
+	const exact = '{"pad":"x"}'.padEnd(DEFAULT_MAX_CONFIG_BYTES);
+	writeJsonConfigAtomically(path, exact);
+	assert.equal(readJsonConfigFile(path).kind, "valid");
+
+	const larger = exact.replace("x", "桜");
+	assert.throws(() => writeJsonConfigAtomically(path, larger), /exceeds/);
+	assert.equal(readFileSync(path, "utf8"), exact);
+	assert.deepEqual(readdirSync(dir), ["config.json"]);
+});
+
 test("writeJsonConfigAtomically creates nested parent directories and leaves no temp files", (t) => {
 	const dir = withTempDir(t);
 	const nested = join(dir, "a", "b", "c", "config.json");
