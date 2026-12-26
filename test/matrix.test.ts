@@ -370,6 +370,24 @@ test("matrix component invalidates on colorMode switch, pauses on ui_prompt, sto
   t.mock.timers.tick(500);
   assert.ok(renderRequests > rendersWhilePaused, "timer resumes on ui_prompt_end when still active");
 
+  // Without a timer tick, only a phase change should replace this cached frame.
+  const working = widget.render(40);
+  await handlers.get("tool_execution_start")!({ toolCallId: "slow" }, ctx);
+  const tool = widget.render(40);
+  assert.notEqual(tool, working);
+  await handlers.get("tool_execution_start")!({ toolCallId: "fast" }, ctx);
+  await handlers.get("tool_execution_end")!({ toolCallId: "fast" }, ctx);
+  assert.equal(widget.render(40), tool, "the slow tool is still running");
+  await handlers.get("message_update")!({ assistantMessageEvent: { type: "text_delta" } }, ctx);
+  assert.equal(widget.render(40), tool, "streaming cannot interrupt tool execution");
+  await handlers.get("tool_execution_end")!({ toolCallId: "slow" }, ctx);
+  assert.notEqual(widget.render(40), tool, "the last tool returns the rain to working");
+
+  await handlers.get("tool_execution_start")!({ toolCallId: "orphan" }, ctx);
+  const orphan = widget.render(40);
+  await handlers.get("turn_start")!({}, ctx);
+  assert.notEqual(widget.render(40), orphan, "a missing end event does not carry over to the next turn");
+
   // If agent_end fires while paused, ui_prompt_end must NOT restart animation.
   await handlers.get("ui_prompt_start")!({}, ctx);
   await handlers.get("agent_end")!({}, ctx);

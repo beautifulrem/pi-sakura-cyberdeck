@@ -52,6 +52,7 @@ export default function sakuraMatrixExtension(pi: ExtensionAPI): void {
   let configWarning: string | undefined;
 
   let activeContext: ExtensionContext | undefined;
+  const activeTools = new Set<string>();
   let phase: Phase = "working";
   let active = false;
   let previewing = false;
@@ -157,6 +158,7 @@ export default function sakuraMatrixExtension(pi: ExtensionAPI): void {
   const stop = () => {
     generation += 1;
     active = false;
+    activeTools.clear();
     previewing = false;
     clearTimers();
     const ctx = activeContext;
@@ -271,17 +273,30 @@ export default function sakuraMatrixExtension(pi: ExtensionAPI): void {
     schedule(generation);
   });
 
+  pi.on("turn_start", () => {
+    if (!activeTools.size) return;
+    activeTools.clear();
+    setPhase("working");
+  });
+
   pi.on("message_update", (event) => {
     if (!active) return;
     noteHostUpdate();
+    if (activeTools.size) return;
     const type = (event?.assistantMessageEvent as { type?: string } | undefined)?.type;
     if (type === "thinking_start" || type === "thinking_delta") setPhase("thinking");
     else if (type === "thinking_end" || type === "text_delta") setPhase("working");
   });
 
-  pi.on("tool_execution_start", () => setPhase("tool"));
+  pi.on("tool_execution_start", (event) => {
+    if (!active) return;
+    activeTools.add(event.toolCallId);
+    setPhase("tool");
+  });
   pi.on("tool_execution_update", () => noteHostUpdate());
-  pi.on("tool_execution_end", () => setPhase("working"));
+  pi.on("tool_execution_end", (event) => {
+    if (activeTools.delete(event.toolCallId)) setPhase(activeTools.size ? "tool" : "working");
+  });
 
   function preview(ctx: ExtensionContext) {
     if (!isInteractiveTui(ctx)) {
