@@ -115,7 +115,9 @@ function applyPorcelainXY(status: GitStatusSummary, x: string, y: string): void 
 			status.staged += 1;
 			break;
 	}
-	if (y === "M") status.modified += 1;
+	// With git add -N, new files and renames appear in the worktree column.
+	if (y === "M" || y === "A") status.modified += 1;
+	else if (y === "R") status.renamed += 1;
 	else if (y === "D") status.deleted += 1;
 	else if (y === "T") status.typechanged += 1;
 }
