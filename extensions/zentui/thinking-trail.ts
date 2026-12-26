@@ -199,19 +199,17 @@ export function splitTaggedThinking(markdown: string): TaggedSegment[] | undefin
 	let textStart = 0;
 	let pos = 0;
 	let fence: string | undefined;
-	let found = false;
+	let newline = markdown.indexOf("\n");
 	while (pos < markdown.length) {
-		const newline = markdown.indexOf("\n", pos);
+		// Adjacent blocks share a line end. A missing newline stays valid to EOF.
+		if (newline !== -1 && pos > newline) newline = markdown.indexOf("\n", pos);
 		const line = sliceLineWithoutCr(markdown, pos, newline);
 		if (fence) {
 			if (closesFence(line, fence)) fence = undefined;
 		} else {
-			const fenceOpen = matchFenceOpen(line);
-			const open = fenceOpen ? null : THINKING_TAG.exec(line);
-			if (fenceOpen) {
-				fence = fenceOpen;
-			} else if (open) {
-				found = true;
+			fence = matchFenceOpen(line);
+			const open = fence ? null : THINKING_TAG.exec(line);
+			if (open) {
 				if (pos > textStart) segments.push({ kind: "text", text: markdown.slice(textStart, pos) });
 				const bodyStart = pos + open[0].length;
 				const closeRegex = CLOSING_TAGS[open[1]!.toLowerCase()]!;
@@ -240,7 +238,7 @@ export function splitTaggedThinking(markdown: string): TaggedSegment[] | undefin
 		if (newline === -1) break;
 		pos = newline + 1;
 	}
-	if (!found) return undefined;
+	if (segments.length === 0) return undefined;
 	if (textStart < markdown.length) segments.push({ kind: "text", text: markdown.slice(textStart) });
 	return segments;
 }
