@@ -727,7 +727,9 @@ test("fullscreen auto scrollbar reserves 1 column for transcript cards and track
 
 	let currentSettings: Record<string, unknown> = {};
 	let throwSettings = false;
+	let settingsReads = 0;
 	const { emit } = await setup(() => {
+		settingsReads++;
 		if (throwSettings) throw new Error("settings unavailable");
 		return currentSettings;
 	});
@@ -769,20 +771,25 @@ test("fullscreen auto scrollbar reserves 1 column for transcript cards and track
 	const topWidth = (lines: readonly string[], idx: number) => stripVTControlCharacters(lines[idx] ?? "").length;
 
 	// 1. Pi 1.7 default: fullscreen + omitted fullscreenScrollbar (defaults to "auto") -> inset 1 (59 cols)
+	settingsReads = 0;
 	assert.equal(topWidth(tool.render(60), 1), 59, "tool card reserves 1 col in fullscreen auto default");
 	assert.equal(topWidth(user.render(60), 0), 59, "user message hairline aligns at 59 cols");
+	assert.equal(settingsReads, 1, "cards in one synchronous render share the settings read");
 
 	// 2. fullscreenScrollbar: "always" -> Pi's ScrollView already subtracts 1, so inset 0 (60 cols)
+	await Promise.resolve();
 	currentSettings = { fullscreenScrollbar: "always" };
 	assert.equal(topWidth(tool.render(60), 1), 60, "tool card does not double-inset under always");
 	assert.equal(topWidth(user.render(60), 0), 60, "user message does not double-inset under always");
 
 	// 3. fullscreenScrollbar: "hidden" -> no scrollbar, inset 0 (60 cols)
+	await Promise.resolve();
 	currentSettings = { fullscreenScrollbar: "hidden" };
 	assert.equal(topWidth(tool.render(60), 1), 60, "tool card uses full width when scrollbar hidden");
 	assert.equal(topWidth(user.render(60), 0), 60, "user message uses full width when scrollbar hidden");
 
 	// 4. Back to explicit "auto" -> inset 1 (59 cols)
+	await Promise.resolve();
 	currentSettings = { fullscreenScrollbar: "auto" };
 	assert.equal(topWidth(tool.render(60), 1), 59);
 	assert.equal(topWidth(user.render(60), 0), 59);
