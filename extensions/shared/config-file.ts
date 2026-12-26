@@ -79,9 +79,11 @@ function readLimit(bytes?: number): number {
 		: DEFAULT_MAX_CONFIG_BYTES;
 }
 
-function oversizedConfig(size: number, maxBytes: number): ReadJsonConfigResult {
+function oversizedConfig(size: number, maxBytes: number) {
 	return {
-		kind: "too-large", size, maxBytes,
+		kind: "too-large" as const,
+		size,
+		maxBytes,
 		error: new Error(`config file exceeds ${maxBytes} bytes (${size} bytes)`),
 	};
 }
@@ -260,6 +262,10 @@ export function writeJsonConfigAtomically(
 	content: string,
 	options?: WriteJsonConfigOptions,
 ): void {
+	const buffer = Buffer.from(content, "utf8");
+	if (buffer.length > DEFAULT_MAX_CONFIG_BYTES) {
+		throw oversizedConfig(buffer.length, DEFAULT_MAX_CONFIG_BYTES).error;
+	}
 	const { targetPath, existingMode } = resolveWriteTarget(path);
 	const targetDir = dirname(targetPath);
 	mkdirSync(targetDir, { recursive: true });
@@ -271,7 +277,6 @@ export function writeJsonConfigAtomically(
 		closeSync: doClose = closeSync, renameSync: doRename = renameSync, unlinkSync: doUnlink = unlinkSync,
 	} = options?.fs ?? {};
 
-	const buffer = Buffer.from(content, "utf8");
 	const tempPath = join(
 		targetDir,
 		`.${basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`,

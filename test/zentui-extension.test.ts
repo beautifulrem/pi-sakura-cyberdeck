@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_CONFIG_BYTES } from "../extensions/shared/config-file";
 
 type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
@@ -205,6 +206,29 @@ test("legacy editor notice recognizes Pi's omitted fullscreen default", async (t
 		await emit("session_shutdown", {}, session.ctx);
 		writeFileSync(configFile, "{}");
 	}
+});
+
+test("Zentui warns once when removing fixedEditor would exceed the config size limit", async (t) => {
+	const original = JSON.stringify({
+		fixedEditor: { enabled: false },
+		features: { editor: false },
+		future: Array(DEFAULT_MAX_CONFIG_BYTES / 4).fill(0),
+	});
+	writeFileSync(configFile, original);
+	const { emit } = await setup();
+	const session = makeCtx(t);
+	t.after(() => {
+		writeFileSync(configFile, "{}");
+		return emit("session_shutdown", {}, session.ctx);
+	});
+
+	await emit("session_start", {}, session.ctx);
+	assert.equal(session.editor(), undefined, "the saved settings still apply");
+	assert.equal(readFileSync(configFile, "utf8"), original);
+	assert.ok(session.notices[0]?.includes(configFile));
+	assert.match(session.notices[0]!, /exceeds.*fixedEditor.*manually/);
+	await emit("session_start", {}, session.ctx);
+	assert.equal(session.notices.length, 1);
 });
 
 test("non-TUI modes install nothing", async (t) => {

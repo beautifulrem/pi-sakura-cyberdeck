@@ -1,9 +1,11 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import { syncColorMode } from "../shared/color";
+import { describeConfigError } from "../shared/config-file";
 import { isInteractiveTui } from "../shared/tui-context";
 import {
 	defaultConfig,
+	getConfigPath,
 	loadConfigWithDiagnostics,
 	type PolishedTuiConfig,
 	removeLegacyFixedEditorConfig,
@@ -310,8 +312,11 @@ export default function (pi: ExtensionAPI) {
 			try {
 				// One-time migration so the block (and any notice) is not repeated on every launch.
 				currentConfig = removeLegacyFixedEditorConfig();
-			} catch {
-				// Read-only config: the notice still shows only once per process.
+			} catch (error) {
+				ctx.ui.notify(
+					`Zentui could not update ${getConfigPath()} (${describeConfigError(error)}). Remove the obsolete fixedEditor key manually.`,
+					"warning",
+				);
 			}
 			if (loaded.legacyFixedEditorEnabled) {
 				let tuiMode: string | undefined;
