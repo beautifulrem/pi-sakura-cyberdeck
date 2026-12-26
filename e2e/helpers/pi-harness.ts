@@ -883,7 +883,11 @@ export interface PiHostDriver {
 	dispose(): Promise<void>;
 }
 
-function buildDefaultSettingsConfig(currentThemeName: string, currentModel?: PiModelInfo): SettingsConfig {
+// Pi 1.11 added the link URL setting. Keep both fixtures checked against older hosts too.
+function buildDefaultSettingsConfig(
+	currentThemeName: string,
+	currentModel?: PiModelInfo,
+): SettingsConfig & { showLinkUrls: boolean } {
 	const typedModel = currentModel as SettingsConfig["currentModel"];
 	return {
 		autoCompact: true,
@@ -909,6 +913,7 @@ function buildDefaultSettingsConfig(currentThemeName: string, currentModel?: PiM
 		availableThemes: ["sakura-macaron", "dark", "light"],
 		hideThinkingBlock: false,
 		mermaidRenderingMode: "final",
+		showLinkUrls: false,
 		collapseChangelog: false,
 		doubleEscapeAction: "tree",
 		treeFilterMode: "default",
@@ -935,7 +940,7 @@ function buildDefaultSettingsConfig(currentThemeName: string, currentModel?: PiM
 	};
 }
 
-function buildNoopSettingsCallbacks(): SettingsCallbacks {
+function buildNoopSettingsCallbacks(): SettingsCallbacks & { onShowLinkUrlsChange: (show: boolean) => void } {
 	const noop = (): void => {};
 	return {
 		onAutoCompactChange: noop,
@@ -956,6 +961,7 @@ function buildNoopSettingsCallbacks(): SettingsCallbacks {
 		onThemePreview: noop,
 		onHideThinkingBlockChange: noop,
 		onMermaidRenderingModeChange: noop,
+		onShowLinkUrlsChange: noop,
 		onCollapseChangelogChange: noop,
 		onDoubleEscapeActionChange: noop,
 		onTreeFilterModeChange: noop,

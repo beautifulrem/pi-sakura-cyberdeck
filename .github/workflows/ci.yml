@@ -24,6 +24,7 @@ jobs:
           - { node: "22.19.0", pi: "1.7.0" }
           - { node: "24", pi: "1.8.0" }
           - { node: "24", pi: "1.9.1" }
+          - { node: "24", pi: "1.12.0" }
           - { node: "24", pi: "" }
           - { node: "26", pi: "" }
     runs-on: ubuntu-latest
