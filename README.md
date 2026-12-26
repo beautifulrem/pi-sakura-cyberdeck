@@ -101,7 +101,7 @@ Other editor extensions (e.g. `pi-fff`) keep their input and autocomplete inside
 ## Requirements
 
 - Pi **>= 0.87.1**. The development host is 1.10.0. CI checks extension loading on 0.87.1
-  and runs the full suite on 1.7.0, 1.8.0, 1.9.1 and the locked development host.
+  and runs the full suite on 1.7.0, 1.8.0, 1.9.1, the locked development host and 1.12.0.
 - Dark terminal background (the theme does not paint a background)
 - Truecolor recommended; 256-color terminals get the nearest palette colors, `NO_COLOR` disables the pack’s own colors
 - Nerd Font for the default icons (`icons.mode: "ascii"` works without)
