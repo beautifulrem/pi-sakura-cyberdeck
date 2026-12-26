@@ -45,6 +45,17 @@ test("porcelain v2 parser reads branch, ahead/behind, stash header and counts", 
 	});
 });
 
+test("intent-to-add files and worktree renames are dirty but not staged", () => {
+	const status = parseGitStatusPorcelain(
+		"1 .A N... 000000 000000 100644 000 000 changed\n" +
+			"2 .R N... 100644 100644 100644 aaa aaa R100 after\tbefore\n",
+	);
+	assert.equal(status.modified, 1);
+	assert.equal(status.renamed, 1);
+	assert.equal(status.staged, 0);
+	assert.equal(status.untracked, 0);
+});
+
 test("porcelain parser: detached head, initial commit, stash fallback for old git", () => {
 	const detached = parseGitStatusPorcelain("# branch.oid abc123\n# branch.head (detached)\n", 2);
 	assert.equal(detached.branch, undefined);
